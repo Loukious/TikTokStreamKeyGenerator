@@ -132,7 +132,7 @@ class MobileDualTests(unittest.TestCase):
             body = parse_qs(create.call_args.kwargs['data'].decode())
             self.assertEqual(params['live_mode'], '6')
             self.assertEqual(params['aid'], '1233')
-            self.assertEqual(params['version_code'], '470104')
+            self.assertEqual(params['version_code'], '470903')
             self.assertEqual(body['live_studio'], ['1'])
             self.assertEqual(body['multi_stream_scene'], ['1'])
             self.assertEqual(body['multi_stream_source'], ['1'])
@@ -157,7 +157,7 @@ class MobileDualTests(unittest.TestCase):
             signed = sign.call_args.kwargs
             query = parse_qs(urlsplit(signed['url']).query)
             self.assertEqual(query['live_mode'], ['6'])
-            self.assertEqual(query['version_name'], ['47.1.4'])
+            self.assertEqual(query['version_name'], ['47.9.3'])
             self.assertEqual(query['iid'], ['444'])
             self.assertEqual(query['aid'], ['1233'])
             for key in profile['request_params']:

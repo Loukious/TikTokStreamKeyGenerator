@@ -258,9 +258,9 @@ class ModeTests(unittest.TestCase):
         self.assertNotIn('install_id', params)
         self.assertNotIn('live_studio', params)
         self.assertNotIn('live_mode', params)
-        self.assertEqual(params['version_code'], '470104')
-        self.assertEqual(params['manifest_version_code'], '2024701040')
-        self.assertEqual(params['update_version_code'], '2024701040')
+        self.assertEqual(params['version_code'], '470903')
+        self.assertEqual(params['manifest_version_code'], '2024709030')
+        self.assertEqual(params['update_version_code'], '2024709030')
 
     def test_android_app_and_build_versions_stay_distinct(self):
         record = mobile_record_defaults({'app_version': '47.2.5', 'version_code': '2024702050',
@@ -291,13 +291,13 @@ class ModeTests(unittest.TestCase):
             for method, path in cases:
                 with self.subTest(path=path):
                     stream._request_json(method, 'https://example.test/' + path,
-                        params={'version_code': '2024701040', 'device_platform': 'PC'},
+                        params={'version_code': '2024709030', 'device_platform': 'PC'},
                         data=b'{}' if method == 'POST' else None)
                     query = parse_qs(urlsplit(sign.call_args.kwargs['url']).query)
                     self.assertEqual(query['device_platform'], ['android'])
-                    self.assertEqual(query['version_code'], ['470104'])
-                    self.assertEqual(query['manifest_version_code'], ['2024701040'])
-                    self.assertEqual(query['update_version_code'], ['2024701040'])
+                    self.assertEqual(query['version_code'], ['470903'])
+                    self.assertEqual(query['manifest_version_code'], ['2024709030'])
+                    self.assertEqual(query['update_version_code'], ['2024709030'])
 
     def test_room_form_mobile_camera_and_screen_capture(self):
         form = create_room_form({}, title='Title', hashtag_id='5', game_tag_id='9', age_restricted=True)
@@ -399,9 +399,9 @@ class ModeTests(unittest.TestCase):
              patch.dict(routing._DISPATCH_CACHE, {'strategy_maps': [{'pc': 'cached'}], 'fetched_at': 10**12}):
             params = routing._tnc_discovery_params(stream.s)
             self.assertEqual((params['aid'], params['device_platform'], params['iid']), ('1233', 'android', '444'))
-            self.assertEqual(params['version_code'], '470104')
-            self.assertEqual(params['ttnet_version'], '4.2.243.64-tiktok')
-            self.assertEqual(params['cronet_version'], 'eeeffe19_2026-08-31')
+            self.assertEqual(params['version_code'], '470903')
+            self.assertEqual(params['ttnet_version'], '4.2.243.66-tiktok')
+            self.assertEqual(params['cronet_version'], '093e42e6_2026-09-28')
             self.assertNotIn('ttwebview_version', params)
             self.assertNotIn('sec-ch-ua-platform', routing.build_common_headers(stream.s))
             self.assertEqual(routing._get_strategy_maps(stream.s), [{'a': 'b'}])
@@ -544,11 +544,11 @@ class ModeTests(unittest.TestCase):
                     self.assertEqual(result['headers']['x-ss-stub'], hashlib.md5(body).hexdigest())
                     self.assertEqual(result['headers']['x-tt-request-tag'], 't=0;n=1')
                     self.assertEqual(parse_qs(urlsplit(result['url']).query)['device_platform'], ['android'])
-                    self.assertEqual(parse_qs(urlsplit(result['url']).query)['version_code'], ['470104'])
+                    self.assertEqual(parse_qs(urlsplit(result['url']).query)['version_code'], ['470903'])
                     decoded.append(json.loads(gzip.decompress(body if encoding == 'gzip' else tt_decrypt(body))))
                 self.assertEqual(decoded[0], decoded[1])
                 self.assertEqual(decoded[0]['header']['openudid'], record['identifiers']['android_id'])
-                self.assertEqual(decoded[0]['header']['version_code'], 470104)
+                self.assertEqual(decoded[0]['header']['version_code'], 470903)
 
     def test_captured_registration_transport_sends_gzip_but_hashes_json(self):
         import base64

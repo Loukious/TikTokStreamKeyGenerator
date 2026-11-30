@@ -4,9 +4,9 @@ import re
 from Libs.region_context import country_code
 
 
-# Network stack versions from the pinned TikTok 47.1.4 Android capture.
-ANDROID_TTNET_VERSION = '4.2.243.64-tiktok'
-ANDROID_CRONET_VERSION = 'eeeffe19_2026-08-31'
+# Network stack versions from the TikTok 47.9.3 Android capture.
+ANDROID_TTNET_VERSION = '4.2.243.66-tiktok'
+ANDROID_CRONET_VERSION = '093e42e6_2026-09-28'
 
 
 def mobile_version_params(record):
@@ -54,12 +54,24 @@ def mobile_record_defaults(record):
         result['identifiers'] = {}
     result.setdefault('fingerprint', {})
     result.setdefault('aid', '1233')
-    result.setdefault('app_version', '47.1.4')
-    result.setdefault('version_code', '2024701040')
-    result.setdefault('ttnet_version', ANDROID_TTNET_VERSION)
-    result.setdefault('cronet_version', ANDROID_CRONET_VERSION)
+    # Upgrade the former defaults without replacing installation identifiers or
+    # custom metadata. This also handles already-saved mobile profiles.
+    for key, previous, current in (
+            ('app_version', '47.1.4', '47.9.3'),
+            ('version_code', '2024701040', '2024709030'),
+            ('ttnet_version', '4.2.243.64-tiktok', ANDROID_TTNET_VERSION),
+            ('cronet_version', 'eeeffe19_2026-08-31', ANDROID_CRONET_VERSION)):
+        if key not in result or str(result[key]) == previous:
+            result[key] = current
+    for key in ('manifest_version_code', 'update_version_code'):
+        if str(result.get(key)) == '2024701040':
+            result[key] = '2024709030'
+    header_sdk = result.get('header_sdk')
+    if isinstance(header_sdk, dict) and header_sdk.get('sdk_version') == 'v05.03.01-ov-android':
+        # Old captured header state cannot be promoted into a new SDK session.
+        result.pop('header_sdk')
     result.setdefault('request_params', {})
-    # Captured offline SDK state, not live provisioning state.
+    # Frame signing has a separately verified SDK/rule configuration.
     result.setdefault('frame_sdk', {
         'sdk_version': 'v05.03.01-ov-android', 'rk_k': 0,
         'metadata_field6': 270088, 'metadata_field7': 4,

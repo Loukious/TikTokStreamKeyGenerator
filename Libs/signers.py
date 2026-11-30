@@ -236,6 +236,7 @@ def signature_headers(
     device_id=None,
     local_id=1877999593,
     *, implementation='pc', url=None, request_headers=None, body_base64=None, install_id=None,
+    sdk_context=None,
 ):
     if implementation not in ('pc', 'mobile'):
         raise ValueError('implementation must be pc or mobile')
@@ -257,6 +258,8 @@ def signature_headers(
     if implementation == 'mobile':
         payload.update(implementation='mobile', url=url, headers=request_headers or {},
                        body_base64=body_base64, install_id=str(install_id or ''))
+        if sdk_context is not None:
+            payload['sdk_context'] = sdk_context
     try:
         headers = _post_signatures(payload)
         if implementation == 'mobile' and not headers.get('x-gorgon'):

@@ -139,14 +139,14 @@ def build_mobile_registration(record, *, timestamp_ms=None, req_id=None,
             raise ValueError()
     except (ValueError, TypeError) as exc:
         raise ValueError('Android API level must be an integer between 1 and 100') from exc
-    version = str(record.get('app_version', '47.1.4'))
+    version = str(record.get('app_version', '47.9.3'))
     # Register#doRegister overwrites header version_code with dotted version.
     if not re.fullmatch(r'[0-9]+(?:\.[0-9]+){2}', version):
         raise ValueError('Android app_version must have three numeric components')
     version_code = 0
     for component in version.split('.'):
         version_code = version_code * 100 + int(component)
-    install_version = int(record.get('version_code', '2024701040'))
+    install_version = int(record.get('version_code', '2024709030'))
     instant = int(time.time() * 1000) if timestamp_ms is None else timestamp_ms
     if isinstance(instant, bool) or not isinstance(instant, int) or instant < 0:
         raise ValueError('timestamp_ms must be a nonnegative integer')

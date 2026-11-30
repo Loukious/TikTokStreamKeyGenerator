@@ -35,12 +35,20 @@ def validate_mobile(record, *, frame_signing=True):
 
 
 def signature_headers(timestamp, aid='8311', *, implementation='pc', device_profile=None,
-                      url=None, headers=None, body=None, install_id=None, **kwargs):
+                      url=None, headers=None, body=None, install_id=None, sdk_context=None, **kwargs):
+    if implementation == 'mobile':
+        if sdk_context is None:
+            sdk_context = (device_profile or {}).get('header_sdk')
+        if sdk_context is not None and (not isinstance(sdk_context, dict)
+                or set(sdk_context) - {'sdk_version', 'argus_fields'}):
+            raise ValueError('Header SDK context supports sdk_version and argus_fields')
     if is_development():
         if implementation == 'mobile':
             return _local_mobile(device_profile).signature_headers(
                 timestamp, url=url, params=kwargs.get('params'), headers=headers, body=body,
-                x_ss_stub=kwargs.get('x_ss_stub'))
+                x_ss_stub=kwargs.get('x_ss_stub'),
+                android_sdk_version=(sdk_context or {}).get('sdk_version'),
+                argus_fields=(sdk_context or {}).get('argus_fields'))
         local = importlib.import_module('DevTools.signers')
         return local.TikTokSigners.signature_headers(timestamp, aid, **kwargs)
     from Libs.signers import signature_headers as hosted
@@ -48,7 +56,7 @@ def signature_headers(timestamp, aid='8311', *, implementation='pc', device_prof
         return hosted(timestamp, aid, **kwargs)
     return hosted(timestamp, aid, implementation='mobile', url=url,
                   request_headers=headers, body_base64=base64.b64encode(body).decode() if body is not None else None,
-                  install_id=install_id, **kwargs)
+                  install_id=install_id, sdk_context=sdk_context, **kwargs)
 
 
 def frame_sign(payload, *, implementation='pc', device_profile=None, **options):
