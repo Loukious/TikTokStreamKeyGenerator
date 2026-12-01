@@ -2,6 +2,8 @@
 
 This project creates a TikTok LIVE room and gives OBS an RTMP target through a local FFmpeg proxy. OBS does not stream directly to TikTok; it streams to the local proxy, and the proxy forwards the stream with the metadata TikTok expects.
 
+Telegram: [TikTok API announcements](https://t.me/LoukiousTikTokAPI)
+
 ## Stream to TikTok directly from OBS
 
 **[Loukious's TikTok extension for OBS-Multi-RTMP](https://github.com/Loukious/obs-multi-rtmp)** brings TikTok streaming into OBS. Start your LIVE with OBS's normal streaming controls or add TikTok destinations in the **Multiple output** dock. The plugin handles room creation, native TikTok signing, and stream metadata inside OBS.
