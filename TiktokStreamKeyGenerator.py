@@ -87,9 +87,11 @@ from Libs.region_context import country_code, session_key, cached_context, remem
 from Libs.device_profiles import has_registered_ids, prepare_device_profiles
 
 from Libs.domain_routing import (
+    STUDIO_SEC_CH_UA,
     attach_webcast_ntp_t0,
     build_common_headers,
     build_endpoint,
+    build_live_studio_browser_version,
     get_synced_unix_seconds,
     resolve_api_host_candidates,
     resolve_webcast_base_url,
@@ -97,7 +99,6 @@ from Libs.domain_routing import (
     update_ntp_from_response,
 )
 from Libs.device_gen import (
-    build_live_studio_browser_version,
     fetch_live_studio_latest_version,
     register_desktop_device_identifiers,
     register_mobile_device_identifiers,
@@ -488,7 +489,6 @@ class Stream:
             record = mobile_record_defaults(record)
         self.client = ClientImplementation(kind, record)
         self.s = _new_http_session()
-        self.s.headers.update(build_common_headers(self.s))
         if self.client.kind == 'mobile':
             self.s._tiktok_tnc_params = {key: value for key, value in self.client.mobile_params(
                 device_id=self.client.record.get('device_id', ''),
@@ -496,9 +496,10 @@ class Stream:
                 if key in ('aid', 'device_id', 'iid', 'device_platform', 'version_code', 'version_name',
                            'ttnet_version', 'cronet_version')}
             self._apply_live_studio_headers()
+        else:
+            self.s.headers.update(build_common_headers(self.s))
         self.roomId = ""
         self.streamId = ""
-        self._cached_live_studio_version = None
         self.cookies_path = _normalize_configured_path(cookies_path or _configured_cookies_path())
         with open(self.cookies_path, "r", encoding="utf-8") as file:
             cookies_file = json.load(file)
@@ -583,9 +584,7 @@ class Stream:
         return cookies
 
     def getLiveStudioLatestVersion(self):
-        if not self._cached_live_studio_version:
-            self._cached_live_studio_version = fetch_live_studio_latest_version(self.s)
-        return self._cached_live_studio_version
+        return fetch_live_studio_latest_version()
 
     def _cookie_value(self, name, default=""):
         try:
@@ -677,7 +676,7 @@ class Stream:
                 "sec-fetch-storage-access": "active",
                 "X-SS-DP": "",
                 "sdk_aid": "8311",
-                "sec-ch-ua": '"Not.A/Brand";v="99", "Chromium";v="136"',
+                "sec-ch-ua": STUDIO_SEC_CH_UA,
                 "sec-ch-ua-mobile": "?0",
                 "sec-ch-ua-platform": '"Windows"',
             }
@@ -2084,7 +2083,7 @@ class Stream:
                 "sec-fetch-storage-access": "active",
                 "X-SS-DP": "",
                 "sdk_aid": "8311",
-                "sec-ch-ua": '"Not.A/Brand";v="99", "Chromium";v="136"',
+                "sec-ch-ua": STUDIO_SEC_CH_UA,
                 "sec-ch-ua-mobile": "?0",
                 "sec-ch-ua-platform": '"Windows"',
             }
@@ -2464,7 +2463,7 @@ def _export_cookie_jar(cookie_jar):
 class LiveStudioBrowserLoginClient:
     def __init__(self, device_id, install_id):
         self.session = _new_http_session()
-        self.version = fetch_live_studio_latest_version(self.session)
+        self.version = fetch_live_studio_latest_version()
         self.browser_version = build_live_studio_browser_version(self.version)
         self.user_agent = f"Mozilla/{self.browser_version}"
         self.device_id = str(device_id).strip() if device_id else "0"
@@ -2484,7 +2483,7 @@ class LiveStudioBrowserLoginClient:
             "sec-fetch-storage-access": "active",
             "X-SS-DP": "",
             "sdk_aid": "8311",
-            "sec-ch-ua": '"Not.A/Brand";v="99", "Chromium";v="136"',
+            "sec-ch-ua": STUDIO_SEC_CH_UA,
             "sec-ch-ua-mobile": "?0",
             "sec-ch-ua-platform": '"Windows"',
         }

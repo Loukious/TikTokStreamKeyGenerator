@@ -36,7 +36,11 @@ class ModeTests(unittest.TestCase):
         p = patch.object(gui.LiveChatClient, 'start')
         p.start()
         self.addCleanup(p.stop)
+        p = patch('Libs.domain_routing.fetch_live_studio_latest_version', return_value='1.40.2')
+        p.start()
+        self.addCleanup(p.stop)
         for name, value in [('CONFIG_PATH', self.path), ('DEFAULT_COOKIES_PATH', self.cookies),
+                            ('fetch_live_studio_latest_version', lambda: '1.40.2'),
                             ('fetch_game_tags', lambda: {'1': 'Test game'})]:
             p = patch.object(gui, name, value)
             p.start()
@@ -407,6 +411,17 @@ class ModeTests(unittest.TestCase):
             self.assertEqual(routing._get_strategy_maps(stream.s), [{'a': 'b'}])
             routing._get_strategy_maps(stream.s)
             fetch.assert_called_once()
+
+    def test_desktop_runtime_metadata(self):
+        from Libs import device_gen, domain_routing
+
+        with requests.Session() as session:
+            browser = device_gen.build_live_studio_browser_version('1.40.2')
+            self.assertIn('TikTokLIVEStudio/1.40.2 Chrome/142.0.7444.48', browser)
+            self.assertIn('Electron/39.5.1-rc.0 TTElectron/39.5.1-rc.0', browser)
+            headers = domain_routing.build_common_headers(session)
+            self.assertEqual(headers['user-agent'], os.getenv('TIKTOK_USER_AGENT', f'Mozilla/{browser}'))
+            self.assertEqual(headers['sec-ch-ua'], '"Not_A Brand";v="99", "Chromium";v="142"')
 
     def test_pc_registration_saves_the_actual_fingerprint(self):
         from Libs import device_gen

@@ -8,20 +8,26 @@ try:
 except Exception:
     curl_requests = None
 
+from .studio_release import fetch_live_studio_latest_version
+
+
+STUDIO_CHROME_VERSION = "142.0.7444.48"
+STUDIO_ELECTRON_VERSION = "39.5.1-rc.0"
+STUDIO_SEC_CH_UA = f'"Not_A Brand";v="99", "Chromium";v="{STUDIO_CHROME_VERSION.split(".", 1)[0]}"'
+
+
+def build_live_studio_browser_version(version):
+    return (
+        "5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        f"(KHTML, like Gecko) TikTokLIVEStudio/{version} Chrome/{STUDIO_CHROME_VERSION} "
+        f"Electron/{STUDIO_ELECTRON_VERSION} TTElectron/{STUDIO_ELECTRON_VERSION} Safari/537.36"
+    )
+
 
 def _new_http_session():
     if curl_requests is not None:
         return curl_requests.Session(impersonate="chrome")
     return requests.session()
-
-
-DEFAULT_TIKTOK_USER_AGENT = os.getenv(
-    "TIKTOK_USER_AGENT",
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) TikTokLIVEStudio/1.27.0 Chrome/136.0.7103.59 "
-    "Electron/36.4.0-alpha.17 "
-    "TTElectron/36.4.0-alpha.17 Safari/537.36",
-)
 
 
 def _load_tnc_endpoints():
@@ -74,7 +80,10 @@ def get_tiktok_user_agent(session=None):
         if candidate and not candidate.lower().startswith("python-requests/"):
             return candidate
 
-    return DEFAULT_TIKTOK_USER_AGENT
+    override = os.getenv("TIKTOK_USER_AGENT")
+    if override is not None:
+        return override
+    return f"Mozilla/{build_live_studio_browser_version(fetch_live_studio_latest_version())}"
 
 
 def _live_studio_version_from_user_agent(session=None):
@@ -82,7 +91,7 @@ def _live_studio_version_from_user_agent(session=None):
     match = re.search(r"TikTokLIVEStudio/([0-9]+(?:\.[0-9]+){1,3})", user_agent)
     if match:
         return match.group(1)
-    return "1.27.0"
+    return fetch_live_studio_latest_version()
 
 
 def build_common_headers(session=None):
@@ -93,7 +102,7 @@ def build_common_headers(session=None):
         "accept": "application/json, text/plain, */*",
         "accept-language": "en-US",
         "user-agent": get_tiktok_user_agent(session),
-        "sec-ch-ua": '"Not.A/Brand";v="99", "Chromium";v="136"',
+        "sec-ch-ua": STUDIO_SEC_CH_UA,
         "sec-ch-ua-mobile": "?0",
         "sec-ch-ua-platform": '"Windows"',
     }

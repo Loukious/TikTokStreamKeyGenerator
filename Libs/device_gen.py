@@ -1,6 +1,5 @@
 import json
 import hashlib
-import os
 import random
 import string
 import uuid
@@ -13,15 +12,14 @@ except Exception:
 
 from .log_encrypt_codec import DEFAULT_LOG_ENCRYPT_KEY, log_encrypt
 from .mobile_device_gen import register_mobile_device_identifiers
+from .studio_release import fetch_live_studio_latest_version
 from .domain_routing import (
     attach_webcast_ntp_t0,
     build_common_headers,
     build_endpoint,
+    build_live_studio_browser_version,
     update_ntp_from_response,
 )
-
-
-MIN_LIVE_STUDIO_VERSION = "1.27.0"
 
 
 def _new_http_session():
@@ -30,23 +28,7 @@ def _new_http_session():
     return requests.session()
 
 
-def _version_tuple(value):
-    parts = []
-    for item in str(value or "").split("."):
-        try:
-            parts.append(int(item))
-        except ValueError:
-            parts.append(0)
-    while len(parts) < 3:
-        parts.append(0)
-    return tuple(parts[:3])
-
-
 DEVICE_REGISTER_PATH = "/service/2/desktop/device_register/"
-LIVE_STUDIO_UPDATE_ENDPOINT = os.getenv(
-    "TIKTOK_TRON_UPDATE_ENDPOINT",
-    "https://tron-sg.bytelemon.com/api/sdk/check_update",
-)
 
 DESKTOP_DEVICE_MODELS = (
     "z790 taichi lite",
@@ -103,46 +85,6 @@ TIMEZONE_PROFILES = (
         "tz_offset": 19800,
     },
 )
-
-
-def fetch_live_studio_latest_version(session=None):
-    params = {
-        "pid": "7393277106664249610",
-        "uid": "0",
-        "branch": "studio/release/stable",
-        "buildId": "0",
-    }
-
-    close_session = session is None
-    client = session if session is not None else _new_http_session()
-    try:
-        response = client.get(
-            LIVE_STUDIO_UPDATE_ENDPOINT,
-            params=params,
-            headers=build_common_headers(client),
-            timeout=15,
-        )
-        discovered = response.json()["data"]["manifest"]["win32"]["version"]
-        if _version_tuple(discovered) < _version_tuple(MIN_LIVE_STUDIO_VERSION):
-            return MIN_LIVE_STUDIO_VERSION
-        return discovered
-    except Exception:
-        # Keep the fallback close to the current captured Live Studio line. An
-        # ancient version here makes signed Webcast traffic look inconsistent
-        # even when the request itself is otherwise correct.
-        return MIN_LIVE_STUDIO_VERSION
-    finally:
-        if close_session:
-            client.close()
-
-
-def build_live_studio_browser_version(version):
-    return (
-        "5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-        f"(KHTML, like Gecko) TikTokLIVEStudio/{version} Chrome/136.0.7103.59 "
-        "Electron/36.4.0-alpha.17 "
-        "TTElectron/36.4.0-alpha.17 Safari/537.36"
-    )
 
 
 def get_device_register_endpoint(session=None):
@@ -259,7 +201,7 @@ def register_desktop_device_identifiers(session=None, timeout=25, *, device_prof
     try:
         client.headers.update(build_common_headers(client))
 
-        version = fetch_live_studio_latest_version(client)
+        version = fetch_live_studio_latest_version()
         saved = device_profile or {}
         identifiers = saved.get('identifiers') or {}
         if identifiers.get('pc_uuid') and identifiers.get('pc_serial'):

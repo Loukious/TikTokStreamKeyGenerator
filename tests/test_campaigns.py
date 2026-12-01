@@ -27,7 +27,6 @@ class CampaignTests(unittest.TestCase):
         stream = gui.Stream(cookies_path=self.cookies, device_type=kind,
                             device_profile={'device_id': '111', 'install_id': '222'})
         self.addCleanup(stream.s.close)
-        stream._cached_live_studio_version = '1.0.0'
         return stream
 
     def card_response(self):

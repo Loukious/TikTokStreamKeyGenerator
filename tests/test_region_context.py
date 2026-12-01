@@ -26,7 +26,6 @@ class RegionTests(unittest.TestCase):
     def stream(self, cookies=None, kind='pc'):
         result = gui.Stream(cookies_path=cookies or self.cookies, device_type=kind,
                             device_profile={'device_id': '111', 'install_id': '222'})
-        result._cached_live_studio_version = '1.37.4'
         self.addCleanup(result.s.close)
         return result
 
