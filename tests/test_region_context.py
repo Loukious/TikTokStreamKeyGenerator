@@ -88,7 +88,7 @@ class RegionTests(unittest.TestCase):
         def response(url, **options):
             seen.append((url, dict(options['params'])))
             if '/passport/' in url:
-                return {'status_code': 0, 'data': {'region': 'TW', 'username': 'fixture'}}
+                return {'status_code': 0, 'data': {'region': 'TW', 'username': 'fixture', 'user_id_str': '99'}}
             if '/region_check/' in url:
                 return {'status_code': 0, 'data': {'priority_region': 'TN', 'store_region': 'TW'}}
             return {'status_code': 0, 'data': {}}
