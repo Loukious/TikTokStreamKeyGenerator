@@ -1,4 +1,4 @@
-"""Dual eligibility and Android Camera LIVE allocation verified on 47.1.4."""
+"""Client-specific dual eligibility and Android Camera LIVE allocation."""
 
 
 def enabled_flag(value):
@@ -24,6 +24,36 @@ def dual_layout_info(scene_payload, threshold_payload):
         'dual_threshold': threshold,
         'dual_layout_unlocked': bool(enabled_flag(allow) and (
             enabled_flag(threshold.get('allowed')) or enabled_flag(threshold.get('dual_canvas_used')))),
+        'dual_days_to_reach': threshold.get('days_to_reach'),
+    }
+
+
+def studio_dual_layout_info(scene_payload, threshold_payload, *, settings_payload=None,
+                            access_payload=None):
+    """Match Studio's optional threshold lock without changing Android's gate.
+
+    Studio 1.40.2 defaults each absent/null threshold flag to true, and a
+    threshold request failure adds no lock. The scene=1 account permission
+    is still required; missing permission data never grants access. A server
+    setting disabling sensitive restrictions or an account whitelist exemption
+    removes the threshold lock, as in Studio's SourceInterface.
+    """
+    scene = successful_data(scene_payload)
+    threshold = successful_data(threshold_payload)
+    allow = scene.get('allow_multi_stream')
+    locked = all(threshold.get(key) is not None and not enabled_flag(threshold[key])
+                 for key in ('allowed', 'dual_canvas_used'))
+    settings = successful_data(settings_payload)
+    sensitive = settings.get('sensitive_restricted_config')
+    sensitive = sensitive if isinstance(sensitive, dict) else {}
+    access = successful_data(access_payload).get('in_list')
+    access = access if isinstance(access, dict) else {}
+    if sensitive.get('enable') is False or enabled_flag(access.get('source_access_whitelist')):
+        locked = False
+    return {
+        'allow_multi_stream_scene1': None if allow is None else enabled_flag(allow),
+        'dual_threshold': threshold,
+        'dual_layout_unlocked': bool(enabled_flag(allow) and not locked),
         'dual_days_to_reach': threshold.get('days_to_reach'),
     }
 

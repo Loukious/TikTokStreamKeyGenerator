@@ -111,7 +111,8 @@ from Libs.live_management import LiveManagement
 from Libs.live_management_ui import LiveManagementDialog
 from Libs.live_appeals import record_key as appeal_record_key
 from Libs.live_appeals_ui import ViolationAppealDialog
-from Libs.mobile_dual_layout import dual_layout_info, dual_create_params, distinct_push_urls, secondary_stream_id
+from Libs.mobile_dual_layout import (dual_layout_info, studio_dual_layout_info,
+                                   dual_create_params, distinct_push_urls, secondary_stream_id)
 from Libs.campaigns import CampaignFormatError, center_params, normalize_campaigns, visit_request
 from Libs.campaign_ui import CampaignsDialog
 from Libs.live_chat import GiftMessage, LiveChatClient
@@ -453,6 +454,20 @@ def _raise_for_webcast_error(payload, action):
     if message:
         status_code = payload.get("status_code") if isinstance(payload, dict) else None
         raise WebcastError(message, status_code=status_code, payload=payload, action=action)
+
+
+def _validated_account_data(payload):
+    _raise_for_webcast_error(payload, 'Account info')
+    data = payload.get('data') or {}
+    if isinstance(data, dict) and str(data.get('error_code')) == '13':
+        raise WebcastError('TikTok session expired. Sign in again and import fresh cookies.',
+                           status_code=13, payload=payload, action='Account info')
+    if not isinstance(data, dict) or data.get('error_code') not in (None, 0, '0'):
+        raise RuntimeError('Cannot identify the signed-in account. Check the selected cookies file.')
+    user_id = str(data.get('user_id_str') or data.get('user_id') or '')
+    if not user_id.isascii() or not user_id.isdigit() or int(user_id) == 0:
+        raise RuntimeError('Cannot identify the signed-in account. Check the selected cookies file.')
+    return data
 
 
 def _encode_multipart_form_data(fields, files, boundary=None):
@@ -826,14 +841,7 @@ class Stream:
         payload = self._signed_get_json(
             build_endpoint('api.tiktokv.com', 'passport/account/info/v2/', self.s),
             params=params, priority_region=priority_region, timeout=20)
-        _raise_for_webcast_error(payload, 'Account info')
-        data = payload.get('data') or {}
-        if not isinstance(data, dict) or data.get('error_code') not in (None, 0, '0'):
-            raise RuntimeError('Cannot identify the signed-in account. Check the selected cookies file.')
-        user_id = str(data.get('user_id_str') or data.get('user_id') or '')
-        if not user_id.isascii() or not user_id.isdigit() or int(user_id) == 0:
-            raise RuntimeError('Cannot identify the signed-in account. Check the selected cookies file.')
-        return data
+        return _validated_account_data(payload)
 
     def _campaign_account_id(self, priority_region=""):
         data = self._cookie_account_info(priority_region)
@@ -2104,7 +2112,7 @@ class Stream:
             params=account_params,
             priority_region=priority_region,
         )
-        account_data = account_payload.get("data", {}) if isinstance(account_payload, dict) else {}
+        account_data = _validated_account_data(account_payload)
         self._account_region = country_code(account_data.get('region'))
         self._ensure_region_context(device_id=device_id, install_id=install_id, refresh=True)
         common_params = self._studio_params(
@@ -2125,6 +2133,7 @@ class Stream:
             params=create_params,
             priority_region=priority_region,
         )
+        _raise_for_webcast_error(create_info, 'LIVE create info')
 
         game_params = dict(common_params)
         game_params["scene"] = "2"
@@ -2133,6 +2142,7 @@ class Stream:
             params=game_params,
             priority_region=priority_region,
         )
+        _raise_for_webcast_error(game_create_info, 'LIVE Studio access')
 
         # Scene=1 is what TikTok LIVE Studio queries to decide whether the
         # dual layout button is shown at all; verified against Charles
@@ -2145,26 +2155,47 @@ class Stream:
             params=dual_params,
             priority_region=priority_region,
         )
+        _raise_for_webcast_error(dual_create_info, 'Dual layout access')
 
         create_data = create_info.get("data", {}) if isinstance(create_info, dict) else {}
         game_data = game_create_info.get("data", {}) if isinstance(game_create_info, dict) else {}
-        dual_data = dual_create_info.get("data", {}) if isinstance(dual_create_info, dict) else {}
-
-        # New-user sensitive-feature restriction: dual layout stays locked
-        # until the account has gone LIVE enough 25-minute sessions.
-        # /webcast/anchor_tool/threshold/check/ -> {allowed, dual_canvas_used,
-        # days_to_reach}. Trailing slash avoids a 301 redirect.
-        threshold = {}
+        # Studio adds a sensitive-feature lock only when BOTH threshold flags
+        # are explicitly false. Missing/null flags or an unavailable threshold
+        # endpoint do not revoke a positive scene=1 account permission.
+        threshold_payload = None
         try:
             threshold_payload = self._signed_get_json(
                 base_url + "webcast/anchor_tool/threshold/check/",
                 params=dict(common_params),
                 priority_region=priority_region,
             )
-            if isinstance(threshold_payload, dict):
-                threshold = threshold_payload.get("data") or {}
         except Exception:
-            threshold = {}
+            pass
+        dual = studio_dual_layout_info(dual_create_info, threshold_payload)
+        if dual['allow_multi_stream_scene1'] and not dual['dual_layout_unlocked']:
+            # Studio applies the threshold only when sensitive restrictions
+            # are enabled AND the account has no source-access exemption.
+            settings_payload = access_payload = None
+            try:
+                settings_payload = self._signed_get_json(
+                    base_url + 'webcast/game/studio/setting/',
+                    params=dict(common_params), priority_region=priority_region)
+            except Exception:
+                pass
+            dual = studio_dual_layout_info(dual_create_info, threshold_payload,
+                                           settings_payload=settings_payload)
+            if not dual['dual_layout_unlocked']:
+                try:
+                    access_payload = self._signed_post_json(
+                        base_url + 'webcast/game/basic/list_check/',
+                        params=dict(common_params),
+                        payload={'item_name': ['source_access_whitelist']},
+                        priority_region=priority_region)
+                except Exception:
+                    pass
+                dual = studio_dual_layout_info(dual_create_info, threshold_payload,
+                                               settings_payload=settings_payload,
+                                               access_payload=access_payload)
 
         ban_status = create_data.get("ban_status") or {}
         advanced_ban_status = create_data.get("advanced_live_ban_status") or {}
@@ -2198,22 +2229,7 @@ class Stream:
             "can_go_live": can_go_live,
             "status": " / ".join(status_parts),
             "allow_multi_stream": game_data.get("allow_multi_stream", False),
-            # Dual layout account-level gate (scene=1), the same signal
-            # LIVE Studio uses to show/hide the dual layout button.
-            "allow_multi_stream_scene1": dual_data.get("allow_multi_stream"),
-            # Sensitive-feature restriction state, mirroring LIVE Studio's
-            # logic: the restriction applies only when
-            #   dualEnable = !allowed && !dual_canvas_used
-            # so an account is unlocked when allowed OR dual_canvas_used
-            # (verified live: a never-used dual-layout account returns
-            # allowed=true, days_to_reach=0, dual_canvas_used=false and the
-            # button is fully enabled in LIVE Studio).
-            "dual_threshold": threshold,
-            "dual_layout_unlocked": bool(
-                dual_data.get("allow_multi_stream")
-                and (threshold.get("allowed") or threshold.get("dual_canvas_used"))
-            ),
-            "dual_days_to_reach": threshold.get("days_to_reach"),
+            **dual,
         }
 
     def _get_dual_layout_info(self, params):
@@ -6528,13 +6544,14 @@ class StreamKeyGeneratorWindow(AccentWindow):
         self.account_can_go_live = bool(info.get("can_go_live", False))
         self.can_go_live_output.setText(str(self.account_can_go_live))
 
-        # Update the cached dual-layout capability. The account is dual-layout
-        # ready only when both server gates pass: allow_multi_stream (scene=1,
-        # the flag LIVE Studio uses to show the button) AND no new-user
-        # sensitive-feature restriction (threshold allowed OR dual_canvas_used,
-        # mirroring LIVE Studio's dualEnable = !allowed && !dual_canvas_used).
+        # The client-specific eligibility helper combines the scene=1 account
+        # permission with that client's threshold behavior.
         allow_dual = info.get("allow_multi_stream_scene1")
         self.dual_layout_supported = None if allow_dual is None else bool(allow_dual and info.get("dual_layout_unlocked"))
+        self.dual_layout_output.setToolTip(
+            "Account dual-layout permission and applicable client restrictions. "
+            "Updated by Refresh Account Info."
+        )
         if allow_dual is not None:
             if not self.dual_layout_supported:
                 self.dual_layout_checkbox.setChecked(False)
@@ -6564,6 +6581,10 @@ class StreamKeyGeneratorWindow(AccentWindow):
         self.account_refresh_timeout.stop()
         self.account_info_in_flight = False
         self.account_load_failed = True
+        # A failed account/permission lookup is not a negative capability result.
+        self.dual_layout_supported = None
+        self.devices.setdefault(self.device_type, {})['dual_layout_supported'] = None
+        self.update_dual_layout_status()
         self.refresh_account_button.setEnabled(True)
         self.refresh_account_button.setText("Refresh Account Info")
         self.update_stream_controls()
