@@ -358,6 +358,16 @@ builds. `Libs.device_gen.register_mobile_device_identifiers` follows the PC
 interface: `(session=None, timeout=25, *, device_profile=None, return_profile=False)`.
 It returns `(device_id, install_id)` by default, or the complete Android record
 with `return_profile=True`. The GUI saves that record independently of PC.
+iPhone and iPad profiles keep their own device/install IDs and register directly
+with TikTok through local `Libs/ios_device_gen.py` code. Select **Mobile (Android /
+iOS)** and then **iPhone** or **iPad**. LIVE headers and frames use the native iOS
+signing profile (`implementation: "ios"`, SDK `v05.02.09-ov-iOS`) on the existing
+signing endpoints. Earlier Android signing defaults on saved iOS profiles are
+migrated automatically without resetting their device IDs. Camera and gaming
+use single-canvas LIVE; iOS dual layout remains unavailable. Native signing has
+been verified offline against reconstructed SDK outputs; end-to-end LIVE
+acceptance with the new iOS signing profile remains unverified.
+
 Header/frame signing for LIVE requests continues to use DevTools in development
 and the API in production; the Android header signer still uses native emulation.
 Android common URL parameters distinguish the app code (`version_code=470104`

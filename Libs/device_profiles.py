@@ -1,7 +1,7 @@
-"""Prepare independent PC/Android installations without exposing hardware forms."""
+"""Prepare independent desktop/mobile installations without hardware forms."""
 import copy
 
-from .client_profiles import mobile_record_defaults
+from .client_profiles import mobile_record_defaults, mobile_platform, switch_mobile_platform
 from .device_gen import generate_desktop_fingerprint, generate_private_pc_identifiers
 from .mobile_device_gen import complete_mobile_device_profile
 
@@ -27,5 +27,15 @@ def prepare_device_profiles(records):
                          **{k: v for k, v in identifiers.items() if v not in ('', None)}}
     pc['fingerprint'] = {**generate_desktop_fingerprint(),
                          **{k: v for k, v in fingerprint.items() if v not in ('', None)}}
-    result['mobile'] = mobile_record_defaults(complete_mobile_device_profile(result.get('mobile', {})))
+    mobile = result.get('mobile', {})
+    if mobile_platform(mobile) != 'android':
+        # Migrate the earlier compatibility-only iOS selection: those IDs and
+        # hardware belonged to Android, so retain them in the Android slot.
+        if mobile.get('identifiers', {}).get('android_id') and mobile.get('identity_platform') != 'ios':
+            platform = mobile_platform(mobile)
+            mobile = {**mobile, 'mobile_platform': 'android'}
+            mobile = switch_mobile_platform(mobile, platform)
+        result['mobile'] = mobile_record_defaults(mobile)
+    else:
+        result['mobile'] = mobile_record_defaults(complete_mobile_device_profile(mobile))
     return result

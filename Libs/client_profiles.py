@@ -9,6 +9,65 @@ ANDROID_TTNET_VERSION = '4.2.243.66-tiktok'
 ANDROID_CRONET_VERSION = '093e42e6_2026-09-28'
 
 
+MOBILE_PLATFORMS = (('Android', 'android'), ('iPhone', 'iphone'), ('iPad', 'ipad'))
+IOS_APP_VERSION = '46.5.0'
+IOS_SDK_VERSION = 'v05.02.09-ov-iOS'
+
+
+def signing_implementation(kind, record=None):
+    if kind == 'mobile' and mobile_platform(record or {}) != 'android':
+        return 'ios'
+    if kind not in ('pc', 'mobile', 'ios'):
+        raise ValueError('implementation must be pc, mobile or ios')
+    return kind
+
+
+def mobile_platform(record):
+    platform = record.get('mobile_platform', 'android')
+    if platform not in ('android', 'iphone', 'ipad'):
+        raise ValueError('Mobile platform must be android, iphone or ipad')
+    return platform
+
+
+def ios_request_params(record):
+    """The minimal iOS profile verified in the 46.5.0 room-create probes.
+
+    iOS registration and signing use an independent native iOS profile.
+    """
+    version = str(record.get('app_version', IOS_APP_VERSION))
+    if not re.fullmatch(r'[0-9]+(?:\.[0-9]+){2}', version):
+        raise ValueError('iOS app_version must have three numeric components')
+    code = 0
+    for component in version.split('.'):
+        code = code * 100 + int(component)
+    return {'aid': '1233', 'app_name': 'musical_ly',
+            'device_platform': mobile_platform(record), 'channel': record.get('channel', 'TestFlight_online'),
+            'version_name': version, 'version_code': str(code)}
+
+
+def switch_mobile_platform(record, platform):
+    """Keep independent installations while retaining the existing mobile schema.
+
+    The active installation stays at devices.mobile for existing callers. Inactive
+    installations live in platform_profiles, without recursive snapshots.
+    """
+    mobile_platform({'mobile_platform': platform})
+    current = copy.deepcopy(record)
+    previous = mobile_platform(current)
+    profiles = current.pop('platform_profiles', {})
+    if not isinstance(profiles, dict) or any(not isinstance(v, dict) for v in profiles.values()):
+        raise ValueError('Mobile platform_profiles must contain profile objects')
+    profiles[previous] = current
+    target = copy.deepcopy(profiles.pop(platform, {}))
+    target.pop('platform_profiles', None)
+    target['mobile_platform'] = platform
+    for key in ('broadcast_type', 'orientation'):
+        target.setdefault(key, current.get(key, 'video' if key == 'broadcast_type' else '1'))
+    target = mobile_record_defaults(target)
+    target['platform_profiles'] = profiles
+    return target
+
+
 def mobile_version_params(record):
     version = str(record['app_version'])
     if not re.fullmatch(r'[0-9]+(?:\.[0-9]+){2}', version):
@@ -49,6 +108,24 @@ def device_records(config):
 
 
 def mobile_record_defaults(record):
+    if mobile_platform(record) != 'android':
+        if record.get('identifiers', {}).get('android_id') and record.get('identity_platform') != 'ios':
+            return switch_mobile_platform({**record, 'mobile_platform': 'android'}, mobile_platform(record))
+        from Libs.ios_device_gen import complete_ios_device_profile
+        result = complete_ios_device_profile(record)
+        for key in ('header_sdk', 'frame_sdk'):
+            context = result.get(key, {})
+            if isinstance(context, dict) and (
+                    str(context.get('sdk_version', '')).endswith('-android')
+                    or (key == 'frame_sdk' and set(context) & {'rk_k', 'captured_rule_1008'})):
+                result.pop(key, None)
+        header_defaults = {'sdk_version': IOS_SDK_VERSION,
+                           'os_version': result.get('fingerprint', {}).get('os_version', '')}
+        frame_defaults = {'sdk_version': IOS_SDK_VERSION, 'metadata_identifier': '',
+                          'metadata_field6': 1, 'metadata_field7': 4}
+        for key, defaults in (('header_sdk', header_defaults), ('frame_sdk', frame_defaults)):
+            result[key] = {**defaults, **result.get(key, {})}
+        return result
     result = copy.deepcopy(record)
     if 'identifiers' not in result:
         result['identifiers'] = {}
@@ -93,16 +170,33 @@ class ClientImplementation:
 
     def frame_sign(self, payload, **options):
         from Libs.signing_backend import frame_sign
-        return frame_sign(payload, implementation=self.kind, device_profile=self.record, **options)
+        return frame_sign(payload, implementation=signing_implementation(self.kind, self.record), device_profile=self.record, **options)
 
     def signature_headers(self, timestamp, *, url, params=None, headers=None, body=None):
         from Libs.signing_backend import signature_headers
         return signature_headers(timestamp, self.aid, url=url, params=params, headers=headers,
                                  body=body, device_id=self.record.get('device_id'),
                                  install_id=self.record.get('install_id'),
-                                 implementation=self.kind, device_profile=self.record)
+                                 implementation=signing_implementation(self.kind, self.record), device_profile=self.record)
 
     def mobile_params(self, *, device_id, install_id, priority_region=''):
+        if mobile_platform(self.record) != 'android':
+            params = ios_request_params(self.record)
+            params.update(device_id=str(device_id), iid=str(install_id),
+                          language='en', app_language='en', webcast_language='en')
+            fp = self.record.get('fingerprint', {})
+            ids = self.record.get('identifiers', {})
+            for source, destination in (('os_version', 'os_version'), ('timezone_name', 'timezone_name')):
+                if fp.get(source):
+                    params[destination] = str(fp[source])
+            if ids.get('vendor_id') and not self.record.get('disable_idfv', False):
+                params['vid'] = ids['vendor_id']
+            if self.record.get('registration', {}).get('device_token'):
+                params['device_token'] = self.record['registration']['device_token']
+            region = country_code(priority_region)
+            if region:
+                params['priority_region'] = region
+            return params
         fp = self.record.get('fingerprint', {})
         identifiers = self.record.get('identifiers', {})
         params = {
@@ -138,6 +232,12 @@ class ClientImplementation:
         return params
 
     def mobile_headers(self):
+        platform = mobile_platform(self.record)
+        if platform != 'android':
+            return {'user-agent': f'TikTok/{self.record.get("app_version", IOS_APP_VERSION)} ({"iPad" if platform == "ipad" else "iPhone"})',
+                    'accept': 'application/json', 'accept-language': 'en-US',
+                    'content-type': 'application/x-www-form-urlencoded; charset=UTF-8',
+                    'sdk_aid': self.aid, 'X-SS-DP': self.aid}
         return {
             'user-agent': self.record.get('user_agent') or f'TikTok/{self.record["app_version"]} (Android)',
             'accept': 'application/json', 'accept-language': 'en-US',

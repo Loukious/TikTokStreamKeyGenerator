@@ -133,7 +133,7 @@ def _normalize_headers(value) -> dict[str, str]:
 
 
 def mobile_api_ready():
-    """Check client configuration; Android support is checked in signing responses.
+    """Check client configuration; mobile support is checked in signing responses.
 
     /health is an internal monitoring endpoint, not a subscriber API route.
     Do not spend a request probing it before real signing operations.
@@ -143,7 +143,7 @@ def mobile_api_ready():
         raise RuntimeError('Mobile signing is not enabled on the hosted API yet. '
                            'Use development mode until the API has been updated.')
     if not _should_use_api():
-        raise HostedSignerError('Configure the signing API key before using Android mode.', kind=SignerFailureKind.SUBSCRIPTION)
+        raise HostedSignerError('Configure the signing API key before using mobile mode.', kind=SignerFailureKind.SUBSCRIPTION)
 
 
 def _string_header(value) -> str:
@@ -238,9 +238,9 @@ def signature_headers(
     *, implementation='pc', url=None, request_headers=None, body_base64=None, install_id=None,
     sdk_context=None,
 ):
-    if implementation not in ('pc', 'mobile'):
-        raise ValueError('implementation must be pc or mobile')
-    if implementation == 'mobile':
+    if implementation not in ('pc', 'mobile', 'ios'):
+        raise ValueError('implementation must be pc, mobile or ios')
+    if implementation in ('mobile', 'ios'):
         mobile_api_ready()
     khronos = _fallback_khronos(timestamp)
     if not _should_use_api():
@@ -255,15 +255,15 @@ def signature_headers(
         "params": params or "",
         "stub": x_ss_stub or "",
     }
-    if implementation == 'mobile':
-        payload.update(implementation='mobile', url=url, headers=request_headers or {},
+    if implementation in ('mobile', 'ios'):
+        payload.update(implementation=implementation, url=url, headers=request_headers or {},
                        body_base64=body_base64, install_id=str(install_id or ''))
         if sdk_context is not None:
             payload['sdk_context'] = sdk_context
     try:
         headers = _post_signatures(payload)
-        if implementation == 'mobile' and not headers.get('x-gorgon'):
-            raise HostedSignerError('Hosted API does not return Android x-gorgon signatures yet.')
+        if implementation in ('mobile', 'ios') and not headers.get('x-gorgon'):
+            raise HostedSignerError('Hosted API does not return mobile x-gorgon signatures yet.')
         if not headers["x-khronos"]:
             headers["x-khronos"] = khronos
         return headers

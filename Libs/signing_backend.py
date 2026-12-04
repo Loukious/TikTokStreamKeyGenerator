@@ -4,6 +4,8 @@ import importlib
 import os
 import sys
 
+from Libs.client_profiles import IOS_SDK_VERSION, mobile_record_defaults, signing_implementation
+
 
 def is_development():
     packaged = bool(getattr(sys, 'frozen', False) or globals().get('__compiled__'))
@@ -21,56 +23,78 @@ def _local_mobile(record):
 
 def validate_mobile(record, *, frame_signing=True):
     if not record.get('device_id') or not record.get('install_id'):
-        raise ValueError('Enter the Android device and install IDs in Device settings.')
+        raise ValueError('Enter the mobile device and install IDs in Device settings.')
     if is_development():
+        record = mobile_record_defaults(record)
         signer = _local_mobile(record)
         if frame_signing:
             signer.frame_sign({'aid': str(record.get('aid', '1233')),
                                'did': record['device_id'], 'uid': '', 'roomid': '',
                                'frametype': '2', 'timestamp': '1700000000'},
-                              captured_rule=bool(record['frame_sdk'].get('captured_rule_1008')))
+                              **_local_frame_options(record))
     else:
         from Libs.signers import mobile_api_ready
         mobile_api_ready()
 
 
+def _local_frame_options(record):
+    context = record.get('frame_sdk', {})
+    if signing_implementation('mobile', record) == 'ios':
+        if context.get('sdk_version', IOS_SDK_VERSION) != IOS_SDK_VERSION:
+            raise ValueError('Unsupported iOS frame SDK version')
+        return {k: v for k, v in context.items() if k != 'sdk_version'}
+    return {'captured_rule': bool(context.get('captured_rule_1008'))}
+
+
 def signature_headers(timestamp, aid='8311', *, implementation='pc', device_profile=None,
                       url=None, headers=None, body=None, install_id=None, sdk_context=None, **kwargs):
-    if implementation == 'mobile':
+    implementation = signing_implementation(implementation, device_profile)
+    if implementation == 'ios' and device_profile is not None:
+        device_profile = mobile_record_defaults(device_profile)
+    if implementation in ('mobile', 'ios'):
         if sdk_context is None:
             sdk_context = (device_profile or {}).get('header_sdk')
+        allowed = {'sdk_version', 'argus_fields'}
+        if implementation == 'ios':
+            allowed.add('os_version')
         if sdk_context is not None and (not isinstance(sdk_context, dict)
-                or set(sdk_context) - {'sdk_version', 'argus_fields'}):
-            raise ValueError('Header SDK context supports sdk_version and argus_fields')
+                or set(sdk_context) - allowed):
+            raise ValueError('Unsupported header SDK context')
     if is_development():
-        if implementation == 'mobile':
+        if implementation in ('mobile', 'ios'):
+            context = sdk_context or {}
+            version_options = ({'ios_sdk_version': context.get('sdk_version'),
+                                'ios_os_version': context.get('os_version', '')}
+                               if implementation == 'ios' else
+                               {'android_sdk_version': context.get('sdk_version')})
             return _local_mobile(device_profile).signature_headers(
                 timestamp, url=url, params=kwargs.get('params'), headers=headers, body=body,
                 x_ss_stub=kwargs.get('x_ss_stub'),
-                android_sdk_version=(sdk_context or {}).get('sdk_version'),
-                argus_fields=(sdk_context or {}).get('argus_fields'))
+                argus_fields=context.get('argus_fields'), **version_options)
         local = importlib.import_module('DevTools.signers')
         return local.TikTokSigners.signature_headers(timestamp, aid, **kwargs)
     from Libs.signers import signature_headers as hosted
     if implementation == 'pc':
         return hosted(timestamp, aid, **kwargs)
-    return hosted(timestamp, aid, implementation='mobile', url=url,
+    return hosted(timestamp, aid, implementation=implementation, url=url,
                   request_headers=headers, body_base64=base64.b64encode(body).decode() if body is not None else None,
                   install_id=install_id, sdk_context=sdk_context, **kwargs)
 
 
 def frame_sign(payload, *, implementation='pc', device_profile=None, **options):
+    implementation = signing_implementation(implementation, device_profile)
+    if implementation == 'ios' and device_profile is not None:
+        device_profile = mobile_record_defaults(device_profile)
     if is_development():
-        if implementation == 'mobile':
+        if implementation in ('mobile', 'ios'):
             return _local_mobile(device_profile).frame_sign(
-                payload, captured_rule=bool(device_profile['frame_sdk'].get('captured_rule_1008')),
-                **options)
+                payload, **{**_local_frame_options(device_profile), **options})
         return importlib.import_module('DevTools.XFrameSign').frame_sign(payload, **options)
     from Libs.XFrameSign import frame_sign as hosted
     if implementation == 'pc':
         return hosted(payload, **options)
-    return hosted(payload, implementation='mobile',
-                  sdk_context=device_profile.get('frame_sdk', {}), **options)
+    return hosted(payload, implementation=implementation,
+                  sdk_context=(device_profile or {}).get('frame_sdk', {}), **options)
 
 
 

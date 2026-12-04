@@ -13,7 +13,7 @@ from PySide6.QtCore import QCoreApplication, QEvent
 from PySide6.QtWidgets import QApplication, QDialog
 
 import TiktokStreamKeyGenerator as gui
-from Libs.client_profiles import ClientImplementation, device_records, mobile_record_defaults
+from Libs.client_profiles import ClientImplementation, device_records, mobile_record_defaults, switch_mobile_platform
 from Libs.mobile_requests import create_room_form
 from Libs import signing_backend as backend
 from Libs import signers as hosted_headers
@@ -302,6 +302,100 @@ class ModeTests(unittest.TestCase):
                     self.assertEqual(query['version_code'], ['470903'])
                     self.assertEqual(query['manifest_version_code'], ['2024709030'])
                     self.assertEqual(query['update_version_code'], ['2024709030'])
+
+    def test_ios_selection_persists_and_blocks_unverified_dual_mode(self):
+        w = self.window()
+        w.start_device_initialization = Mock()
+        w.device_type_combo.setCurrentIndex(1)
+        w.dual_layout_supported = True
+        options = w.mobile_broadcast_options
+        options.platform_combo.setCurrentIndex(options.platform_combo.findData('ipad'))
+        self.assertEqual(w.devices['mobile']['mobile_platform'], 'ipad')
+        self.assertTrue(options.mode_combo.isEnabled())
+        self.assertFalse(w.dual_layout_checkbox.isEnabled())
+        self.assertEqual(options.mode_combo.currentData(), 'video')
+        saved = json.loads(Path(self.path).read_text())
+        self.assertEqual(saved['devices']['mobile']['mobile_platform'], 'ipad')
+        restored = self.window()
+        self.assertEqual(restored.mobile_broadcast_options.platform_combo.currentData(), 'ipad')
+        options.platform_combo.setCurrentIndex(0)
+        self.assertTrue(options.mode_combo.isEnabled())
+        # Android restores its own account eligibility, not iOS eligibility.
+        self.assertTrue(w.dual_layout_checkbox.isEnabled())
+
+    def test_ios_requests_sign_final_ios_profile_without_android_metadata(self):
+        for platform in ('iphone', 'ipad'):
+            record = {'device_id': '333', 'install_id': '444', 'mobile_platform': platform}
+            with gui.Stream(cookies_path=self.cookies, device_type='mobile', device_profile=record) as stream, \
+                 patch.object(stream.client, 'signature_headers', return_value={'x-argus': 'fixture'}) as sign, \
+                 patch.object(stream.s, 'request', return_value=Mock(status_code=200, headers={},
+                     json=lambda: {'status_code': 0})) as transport, patch.object(stream, 'save_cookies'):
+                for path in ('webcast/room/create/', 'webcast/room/ping/anchor/', 'passport/account/info/v2/'):
+                    stream._request_json('POST', 'https://example.test/' + path,
+                        params={'version_code': 'old', 'device_platform': 'windows', 'channel': 'studio',
+                                'manifest_version_code': 'old', 'os_api': '37', 'live_mode': '6'}, data=b'title=test')
+                    query = parse_qs(urlsplit(sign.call_args.kwargs['url']).query)
+                    self.assertEqual(query['device_platform'], [platform])
+                    self.assertEqual(query['version_name'], ['46.5.0'])
+                    self.assertEqual(query['version_code'], ['460500'])
+                    self.assertEqual(query['channel'], ['TestFlight_online'])
+                    self.assertEqual(query['iid'], ['444'])
+                    for key in ('os_api', 'manifest_version_code', 'ttnet_version', 'live_mode'):
+                        self.assertNotIn(key, query)
+                    self.assertEqual(sign.call_args.kwargs['body'], b'title=test')
+                    self.assertEqual(transport.call_args.kwargs['data'], b'title=test')
+                    self.assertIn('iPad' if platform == 'ipad' else 'iPhone',
+                                  sign.call_args.kwargs['headers']['user-agent'])
+
+    def test_ios_camera_form_and_native_signer(self):
+        record = mobile_record_defaults({'mobile_platform': 'iphone', 'device_id': '333', 'install_id': '444',
+                                        'create_params': {'live_agreement': '0', 'live_mode': '6'}})
+        with patch('Libs.mobile_requests.time.time_ns', return_value=1700000000123456789):
+            form = create_room_form(record, title='Test', hashtag_id='5')
+        self.assertEqual(form['live_agreement'], '1')
+        self.assertEqual(form['live_type_str'], 'video_live')
+        self.assertEqual(form['expected_start_time'], '1700000000123')
+        self.assertRegex(form['timestamp'], r'^1700000000123\.[0-9]{6}$')
+        self.assertNotIn('live_mode', form)
+        with self.assertRaisesRegex(ValueError, 'single-canvas LIVE only'):
+            create_room_form(record, title='Test', hashtag_id='5', multi_stream_scene=True)
+        client = ClientImplementation('mobile', record)
+        with patch.object(backend, 'signature_headers', return_value={}) as sign:
+            client.signature_headers(1700000000, url='https://example.test/?device_platform=iphone')
+        self.assertEqual(sign.call_args.kwargs['implementation'], 'ios')
+        self.assertEqual(sign.call_args.args[1], '1233')
+        android = ClientImplementation('mobile', switch_mobile_platform(record, 'android'))
+        self.assertEqual(android.mobile_params(device_id='333', install_id='444')['version_name'], '47.9.3')
+
+    def test_ios_gaming_form_matches_traced_screen_share_fields(self):
+        for platform in ('iphone', 'ipad'):
+            for orientation in ('1', '2'):
+                with self.subTest(platform=platform, orientation=orientation):
+                    record = {'mobile_platform': platform, 'broadcast_type': 'screen_record',
+                              'orientation': orientation, 'create_params': {'live_room_mode': '4', 'live_mode': '6'}}
+                    form = create_room_form(record, title='Gaming', hashtag_id='5', game_tag_id='42')
+                    self.assertEqual(form['live_type_str'], 'screen_share')
+                    self.assertEqual(form['screen_shot'], '1')
+                    self.assertEqual(form['game_tag_id'], '42')
+                    self.assertEqual(form['orientation'], orientation)
+                    self.assertEqual(form['live_agreement'], '1')
+                    self.assertNotIn('live_room_mode', form)
+                    self.assertNotIn('live_mode', form)
+        with self.assertRaisesRegex(ValueError, 'iOS gaming orientation'):
+            create_room_form({'mobile_platform': 'iphone', 'broadcast_type': 'screen_record',
+                              'orientation': '0'}, title='Gaming', hashtag_id='5')
+        w = self.window()
+        w.start_device_initialization = Mock()
+        w.device_type_combo.setCurrentIndex(1)
+        options = w.mobile_broadcast_options
+        options.platform_combo.setCurrentIndex(options.platform_combo.findData('iphone'))
+        options.mode_combo.setCurrentIndex(options.mode_combo.findData('screen_record'))
+        options.orientation_combo.setCurrentIndex(options.orientation_combo.findData('2'))
+        self.assertEqual(w.devices['mobile']['broadcast_type'], 'screen_record')
+        self.assertEqual(w.devices['mobile']['orientation'], '2')
+        restored = self.window()
+        self.assertEqual(restored.mobile_broadcast_options.mode_combo.currentData(), 'screen_record')
+        self.assertEqual(restored.mobile_broadcast_options.orientation_combo.currentData(), '2')
 
     def test_room_form_mobile_camera_and_screen_capture(self):
         form = create_room_form({}, title='Title', hashtag_id='5', game_tag_id='9', age_restricted=True)

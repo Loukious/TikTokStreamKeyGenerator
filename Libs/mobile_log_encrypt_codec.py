@@ -1,7 +1,9 @@
-"""Python implementation of TikTok 47.1.4's ttEncrypt envelope.
+"""Python implementation of the verified Android/iOS ttEncrypt envelope.
 
 Recovered from libEncryptor: JNI 0x7af0 -> helper 0x293c, SHA-512 at
 0x6b10 and AES-CBC at 0x27c0. No TikTok binary or emulator is loaded.
+Also verified byte-for-byte against the native iOS 46.5.0 bd_dataByDecorated
+routine on six offline ARM64 vectors, including compressed registration JSON.
 Input is exact bytes: this layer does not add JSON serialization or gzip.
 """
 import hashlib

@@ -104,7 +104,9 @@ from Libs.device_gen import (
     register_mobile_device_identifiers,
 )
 from Libs.signing_backend import signature_headers, is_development
-from Libs.client_profiles import ClientImplementation, device_records, mobile_record_defaults, normalize_device_type
+from Libs.ios_device_gen import register_ios_device_identifiers
+from Libs.client_profiles import (ClientImplementation, MOBILE_PLATFORMS, device_records,
+                                  mobile_record_defaults, normalize_device_type, switch_mobile_platform)
 from Libs.mobile_requests import create_room_form, MOBILE_BROADCAST_MODES, MOBILE_ORIENTATIONS
 from Libs.live_settings import CONTENT_DISCLOSURES, LiveSettings
 from Libs.live_management import LiveManagement
@@ -370,8 +372,8 @@ def _param_value(params, name, default=None):
 
 
 def _build_signature_headers(timestamp, aid="8311", params=None, x_ss_stub=None):
-    # Android signs the final URL, cookies and body immediately before transport.
-    if _param_value(params, 'device_platform') == 'android':
+    # Mobile profiles sign the final URL, cookies and body immediately before transport.
+    if _param_value(params, 'device_platform') in ('android', 'iphone', 'ipad'):
         return {}
     device_id = _param_value(params, "device_id")
     return signature_headers(
@@ -946,16 +948,26 @@ class Stream:
             common = self.client.mobile_params(device_id=self.client.record.get('device_id', ''),
                                                install_id=self.client.record.get('install_id', ''))
             params = {**common, **(params or {})}
-            # Version metadata must remain tied to the selected Android app,
+            # Version metadata must remain tied to the selected mobile profile,
             # including callers carrying old PC/build-code query values.
             for key in ('version_name', 'version_code', 'manifest_version_code', 'update_version_code'):
-                params[key] = common[key]
+                if key in common:
+                    params[key] = common[key]
+                else:
+                    params.pop(key, None)
             params.update(aid=self.client.aid, device_id=self.client.record.get('device_id', ''),
-                          iid=self.client.record.get('install_id', ''), device_platform='android')
+                          iid=self.client.record.get('install_id', ''), device_platform=common['device_platform'])
             for key in ('install_id', 'live_studio', 'multi_stream_scene', 'multi_stream_source'):
                 params.pop(key, None)
             if urllib.parse.urlsplit(url).path.endswith('/webcast/room/create/') and str(params.get('live_mode')) == '6':
                 params = dual_create_params(params)
+            if common['device_platform'] in ('iphone', 'ipad'):
+                params.update(channel=common['channel'], app_name=common['app_name'])
+                for key in ('ttnet_version', 'cronet_version', 'android_id', 'clientudid',
+                            'device_brand', 'device_type', 'os_api', 'os_version', 'resolution', 'dpi', 'ac', 'cdid', 'live_mode'):
+                    params.pop(key, None)
+                if common.get('os_version'):
+                    params['os_version'] = common['os_version']
             self._apply_live_studio_headers()
             request_headers = dict(requests.structures.CaseInsensitiveDict(
                 {**dict(self.s.headers), **request_headers}))
@@ -3139,6 +3151,17 @@ class MobileBroadcastOptions(QWidget):
         layout.setSizeConstraint(QVBoxLayout.SetMinimumSize)
         mode_row = QHBoxLayout()
         mode_row.setSpacing(6)
+        platform_row = QHBoxLayout()
+        self.platform_label = QLabel('Platform:')
+        self.platform_label.setStyleSheet('font-weight: bold;')
+        platform_row.addWidget(self.platform_label)
+        self.platform_combo = QComboBox()
+        for label, value in MOBILE_PLATFORMS:
+            self.platform_combo.addItem(label, value)
+        self.platform_combo.setToolTip('Each platform keeps its own device IDs and local installation profile. iPhone/iPad use native iOS request and frame signing.')
+        platform_row.addWidget(self.platform_combo, 1)
+        layout.addLayout(platform_row)
+        self.platform_combo.currentIndexChanged.connect(self.on_changed)
         self.mode_label = QLabel('Broadcast:')
         self.mode_label.setStyleSheet('font-weight: bold;')
         mode_row.addWidget(self.mode_label)
@@ -3167,7 +3190,7 @@ class MobileBroadcastOptions(QWidget):
         self.orientation_combo.currentIndexChanged.connect(self.on_changed)
 
     def _set_label_width(self, width):
-        for label in (self.mode_label, self.orientation_label):
+        for label in (self.platform_label, self.mode_label, self.orientation_label):
             label.setFixedWidth(width)
 
     def eventFilter(self, watched, event):
@@ -3183,6 +3206,7 @@ class MobileBroadcastOptions(QWidget):
     def set_record(self, record):
         self.updating = True
         try:
+            self.platform_combo.setCurrentIndex(max(0, self.platform_combo.findData(record.get('mobile_platform', 'android'))))
             index = self.mode_combo.findData(record.get('broadcast_type', 'video'))
             self.mode_combo.setCurrentIndex(max(0, index))
             orientation = str(record.get('orientation', '1'))
@@ -3199,6 +3223,7 @@ class MobileBroadcastOptions(QWidget):
             self.updating = False
 
     def update_record(self, record):
+        record['mobile_platform'] = self.platform_combo.currentData()
         record['broadcast_type'] = self.mode_combo.currentData()
         # Keep the gaming orientation when switching to camera and back.
         record['orientation'] = self.orientation_combo.currentData()
@@ -3462,7 +3487,7 @@ class StreamKeyGeneratorWindow(AccentWindow):
         input_layout.addWidget(client_label, 3, 0)
         self.device_type_combo = QComboBox()
         self.device_type_combo.addItem('PC (Studio)', 'pc')
-        self.device_type_combo.addItem('Android', 'mobile')
+        self.device_type_combo.addItem('Mobile (Android / iOS)', 'mobile')
         self.device_type_combo.currentIndexChanged.connect(self.on_device_type_changed)
         mode_row.addWidget(self.device_type_combo, 1)
         self.device_settings_button = ToolButton(FluentIcon.SETTING)
@@ -5315,7 +5340,7 @@ class StreamKeyGeneratorWindow(AccentWindow):
         self.mobile_broadcast_options.setEnabled(not self.device_settings_busy())
         self.close_room_checkbox.setEnabled(not mobile)
         self.login_button.setEnabled(not mobile)
-        self.login_button.setToolTip('Import Android cookies for mobile mode.' if mobile else '')
+        self.login_button.setToolTip('Import cookies for mobile mode.' if mobile else '')
         self.rapidapi_key_edit.setEnabled(not is_development())
         self.update_dual_layout_status()
 
@@ -5329,10 +5354,30 @@ class StreamKeyGeneratorWindow(AccentWindow):
         if self.device_type != 'mobile' or self.device_settings_busy():
             self.mobile_broadcast_options.set_record(self.devices.get('mobile', {}))
             return
+        platform = self.mobile_broadcast_options.platform_combo.currentData()
+        previous = self.devices.get('mobile', {}).get('mobile_platform', 'android')
+        if platform != previous:
+            self.invalidate_account_refresh()
+            self.devices = self.saved_device_records()
+            record = switch_mobile_platform(self.devices['mobile'], platform)
+            self.devices['mobile'] = record
+            self.device_id, self.install_id = str(record.get('device_id') or ''), str(record.get('install_id') or '')
+            self.dual_layout_supported = record.get('dual_layout_supported')
+            self.account_can_go_live = None
+            self.account_username.clear()
+            self.account_status.clear()
+            self.can_go_live_output.clear()
+            self.clear_output_fields()
+            self.mobile_broadcast_options.set_record(record)
         self.mobile_broadcast_options.update_record(self.devices.setdefault('mobile', {}))
         self.update_dual_layout_status()
         self.on_topic_changed(self.topic_combo.currentText())
         self.save_config(show_message=False)
+        if platform != previous:
+            self.start_device_initialization()
+            self.update_stream_controls()
+            if self.has_device_identifiers() and self.get_cookie_file_status()[0]:
+                self.schedule_account_refresh()
 
     def on_device_type_changed(self):
         kind = self.device_type_combo.currentData()
@@ -5391,6 +5436,12 @@ class StreamKeyGeneratorWindow(AccentWindow):
             self.show_error('Device setup could not finish. Use Retry device setup or enter the IDs in Device settings.')
         return ready
 
+    def device_setup_name(self, kind):
+        if kind == 'pc':
+            return 'PC'
+        platform = self.devices.get('mobile', {}).get('mobile_platform', 'android')
+        return {'android': 'Android', 'iphone': 'iPhone', 'ipad': 'iPad'}.get(platform, 'Mobile')
+
     def start_device_initialization(self):
         if self.device_initialization_in_flight or self.is_live or self.local_proxy_starting:
             return
@@ -5404,6 +5455,8 @@ class StreamKeyGeneratorWindow(AccentWindow):
             self.device_setup_details_button.show()
             self.retry_devices_button.show()
             return
+        active = self.devices.get(self.device_type, {})
+        self.device_id, self.install_id = str(active.get('device_id') or ''), str(active.get('install_id') or '')
         # Save the local fingerprints before network I/O so a failed attempt or
         # a restart reuses the same installation instead of rotating its UUIDs.
         self.save_config(show_message=False)
@@ -5418,7 +5471,7 @@ class StreamKeyGeneratorWindow(AccentWindow):
         import copy
         pending = {kind: copy.deepcopy(self.devices[kind]) for kind in missing}
         self.device_initialization_in_flight = True
-        self.device_setup_status.setText('Creating device IDs for ' + ', '.join('PC' if k == 'pc' else 'Android' for k in missing) + '…')
+        self.device_setup_status.setText('Creating device IDs for ' + ', '.join(self.device_setup_name(k) for k in missing) + '…')
         self.device_setup_status.show()
         self.device_setup_details_button.hide()
         self.retry_devices_button.hide()
@@ -5427,7 +5480,9 @@ class StreamKeyGeneratorWindow(AccentWindow):
         def worker():
             errors = {}
             for kind, profile in pending.items():
-                register = register_desktop_device_identifiers if kind == 'pc' else register_mobile_device_identifiers
+                register = (register_desktop_device_identifiers if kind == 'pc' else
+                            register_ios_device_identifiers if profile.get('mobile_platform', 'android') != 'android'
+                            else register_mobile_device_identifiers)
                 try:
                     record = register(device_profile=profile, return_profile=True)
                     if not has_registered_ids(record):
@@ -5449,12 +5504,12 @@ class StreamKeyGeneratorWindow(AccentWindow):
         self.device_initialization_in_flight = False
         self.device_initialization_errors = errors
         if errors:
-            names = ', '.join('PC' if k == 'pc' else 'Android' for k in errors)
+            names = ', '.join(self.device_setup_name(k) for k in errors)
             zero_ids = errors.get('mobile', '').startswith('TikTok returned zero Android')
             self.device_setup_status.setText(
                 'TikTok did not issue Android IDs. Use valid Android IDs or PC mode.' if zero_ids and len(errors) == 1
                 else names + ' device setup failed. Open Details for the reason.')
-            self.device_setup_status.setToolTip('\n'.join(('PC' if k == 'pc' else 'Android') + ': ' + str(v) for k, v in errors.items()))
+            self.device_setup_status.setToolTip('\n'.join(self.device_setup_name(k) + ': ' + str(v) for k, v in errors.items()))
             self.device_setup_status.show()
             self.retry_devices_button.show()
             self.device_setup_details_button.show()
@@ -5472,7 +5527,7 @@ class StreamKeyGeneratorWindow(AccentWindow):
         if not self.device_initialization_errors:
             return
         details = '\n\n'.join(
-            ('PC' if key == 'pc' else 'Android' if key == 'mobile' else 'Device setup') + ': ' + str(message)
+            (self.device_setup_name(key) if key in ('pc', 'mobile') else 'Device setup') + ': ' + str(message)
             for key, message in self.device_initialization_errors.items())
         QMessageBox.information(self, 'Device setup details', details)
 
@@ -6807,7 +6862,7 @@ class StreamKeyGeneratorWindow(AccentWindow):
             QDesktopServices.openUrl(QUrl(COOKIE_EXPORT_GUIDE_URL))
             return
         if self.device_type == 'mobile':
-            self.show_error('Browser login uses PC identities. Import cookies from your Android session for mobile mode.')
+            self.show_error('Browser login uses PC identities. Import your TikTok cookies for mobile mode.')
             return
         if not self.ensure_device_identifiers(show_popup=True):
             return
@@ -6962,19 +7017,21 @@ class StreamKeyGeneratorWindow(AccentWindow):
 
     def update_dual_layout_status(self):
         supported = getattr(self, 'dual_layout_supported', None)
-        mobile_camera = (self.device_type != 'mobile' or
-                         self.devices.get('mobile', {}).get('broadcast_type', 'video') == 'video')
+        ios = (self.device_type == 'mobile' and
+               self.devices.get('mobile', {}).get('mobile_platform', 'android') != 'android')
+        mobile_camera = (not ios and (self.device_type != 'mobile' or
+                         self.devices.get('mobile', {}).get('broadcast_type', 'video') == 'video'))
         field = getattr(self, 'dual_layout_output', None)
         if field is not None:
             field.setText(('Unknown' if supported is None else str(bool(supported)))
-                          if mobile_camera else 'Camera LIVE only')
+                          if mobile_camera else ('Unavailable for iOS' if ios else 'Camera LIVE only'))
             field.setCursorPosition(0)
         checkbox = getattr(self, 'dual_layout_checkbox', None)
         if checkbox is not None:
             enabled = mobile_camera and supported is True
             checkbox.setEnabled(enabled)
             if not mobile_camera:
-                checkbox.setToolTip('Android Dual Layout requires Camera LIVE. Mobile gaming screen capture uses one canvas.')
+                checkbox.setToolTip('iOS dual layout has not been verified.' if ios else 'Android Dual Layout requires Camera LIVE. Mobile gaming screen capture uses one canvas.')
             elif self.device_type == 'mobile':
                 checkbox.setToolTip('Create a Camera LIVE dual room. Landscape uses the secondary endpoint; portrait uses the main endpoint. Requires account unlock checks.')
             else:
@@ -7358,13 +7415,13 @@ class DeviceSettingsDialog(QDialog):
         import copy
         self.kind = kind
         self.record = copy.deepcopy(record)
-        self.setWindowTitle('Android device settings' if kind == 'mobile' else 'PC device settings')
+        self.setWindowTitle('Mobile device settings' if kind == 'mobile' else 'PC device settings')
         self.setMinimumWidth(440)
         self.resize(480, 340)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 20, 24, 24)
         layout.setSpacing(14)
-        layout.addWidget(TitleLabel('Android device' if kind == 'mobile' else 'PC device'))
+        layout.addWidget(TitleLabel('Mobile device' if kind == 'mobile' else 'PC device'))
         hint = QLabel('Edit the IDs for this installation.')
         hint.setWordWrap(True)
         layout.addWidget(hint)

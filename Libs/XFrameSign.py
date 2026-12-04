@@ -560,22 +560,22 @@ def _frame_sign_from_api(payload: dict) -> dict:
 
 
 def frame_sign(input_json, *, implementation='pc', sdk_context=None, **kwargs) -> dict:
-    if implementation not in ('pc', 'mobile'):
-        raise ValueError('implementation must be pc or mobile')
-    if implementation == 'mobile':
+    if implementation not in ('pc', 'mobile', 'ios'):
+        raise ValueError('implementation must be pc, mobile or ios')
+    if implementation in ('mobile', 'ios'):
         from Libs.signers import mobile_api_ready
         mobile_api_ready()
         if kwargs:
             raise ValueError('Hosted signing does not accept local entropy options')
         payload = _json_payload(input_json)
-        data = _post_json('/framesign', {'payload': payload, 'implementation': 'mobile',
+        data = _post_json('/framesign', {'payload': payload, 'implementation': implementation,
                                        'sdk_context': sdk_context or {}}, timeout=20)
         try:
             result = _normalize_sign_result(data, payload)
         except ValueError as exc:
             raise HostedSignerError(str(exc)) from exc
         if str(result.get('signversion')) != '2.0':
-            raise HostedSignerError('Hosted API does not return Android frameSign 2.0 yet.')
+            raise HostedSignerError('Hosted API does not return mobile frameSign 2.0 yet.')
         return result
     payload = _json_payload(input_json)
     if kwargs:
