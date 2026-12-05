@@ -17,6 +17,7 @@ if str(APP_ROOT) not in sys.path:
 # `from DevTools.XFrameSign import frame_sign`. Do not include that development
 # module in a production build.
 from Libs.signing_backend import frame_sign, is_development
+from Libs.client_profiles import signing_implementation
 from Libs.error_reporting import OperationError, write_proxy_error
 
 
@@ -105,7 +106,7 @@ def _sign_result_summary(value):
 
 class LocalSeiSigner:
     def __init__(self, *, uid, device_id, room_id, aid, width, height, log=None, implementation="pc", device_profile=None):
-        self.implementation = implementation
+        self.implementation = signing_implementation(implementation, device_profile)
         self.device_profile = device_profile or {}
         self.uid = str(uid or "")
         self.device_id = str(device_id or "")
@@ -115,6 +116,9 @@ class LocalSeiSigner:
         self.height = int(height)
         self.log = log
         self.index = -1
+        # The mobile SDK signs a separate request counter. It is unrelated to
+        # the outer SEI packet index and survives reconnects to this room.
+        self._next_signed_index = 1
         self._last_sign_result = None
         self._last_signed_ms = 0
         self._next_refresh_flv_ts = None
@@ -133,15 +137,40 @@ class LocalSeiSigner:
         )
         self.log.flush()
 
-    def _build_sign_input(self, now_ms):
-        return {
+    def _build_sign_input(self, now_ms, *, startup=False):
+        payload = {
             "aid": self.aid,
             "uid": self.uid,
             "did": self.device_id,
             "roomid": self.room_id,
-            "frametype": "2",
+            "frametype": "1" if startup else "2",
             "timestamp": str(now_ms // 1000),
         }
+        if self.implementation != 'pc':
+            with self._sign_lock:
+                if not startup:
+                    payload['index'] = str(self._next_signed_index)
+                    self._next_signed_index += 1
+                elif self.implementation == 'ios':
+                    payload['index'] = '0'
+            # Android's FrameSignHelper uses currentTimeMillis; iOS's
+            # signInfoWithType:index: formats Unix seconds with %.0f.
+            payload['timestamp'] = str(now_ms if self.implementation == 'mobile'
+                                       else round(now_ms / 1000))
+        return payload
+
+    def startup_metadata(self, now_ms=None):
+        """Type-1 RTMP metadata, separate from the type-2 video SEI cache."""
+        if self.implementation == 'pc':
+            return None
+        if now_ms is None:
+            now_ms = int(time.time() * 1000)
+        result = frame_sign(self._build_sign_input(now_ms, startup=True),
+                            implementation=self.implementation, device_profile=self.device_profile)
+        if not isinstance(result, dict) or str(result.get('frametype')) != '1' or not result.get('signinfo') or not result.get('signvalue'):
+            raise OperationError('Mobile startup metadata signing failed', ValueError('Invalid type-1 result'))
+        self._log_sign_result('rtmp_startup_metadata', now_ms, result)
+        return json.dumps(result, separators=(',', ':'), ensure_ascii=False)
 
     def _log_cache(self, message):
         if self.log is not None:
@@ -375,7 +404,8 @@ def ffmpeg_listen_cmd(ffmpeg, listen_url, timeout):
     ]
 
 
-def ffmpeg_push_cmd(ffmpeg, output_url):
+def ffmpeg_push_cmd(ffmpeg, output_url, *, startup_metadata=None):
+    metadata_options = ["-metadata", "signResult=" + startup_metadata] if startup_metadata is not None else []
     return [
         ffmpeg,
         "-hide_banner",
@@ -393,6 +423,7 @@ def ffmpeg_push_cmd(ffmpeg, output_url):
         "0:a:0?",
         "-c",
         "copy",
+        *metadata_options,
         "-f",
         "flv",
         output_url,
@@ -588,7 +619,7 @@ def _relay_once(args, signer, log):
     def output_factory():
         nonlocal push_proc, dump_file
         push_proc = subprocess.Popen(
-            ffmpeg_push_cmd(args.ffmpeg, args.output_url),
+            ffmpeg_push_cmd(args.ffmpeg, args.output_url, startup_metadata=signer.startup_metadata()),
             stdin=subprocess.PIPE,
             stderr=subprocess.PIPE,
             creationflags=_subprocess_creationflags(),
