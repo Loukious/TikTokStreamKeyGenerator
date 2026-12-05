@@ -473,7 +473,7 @@ class TeeOutput:
                 self.dump_file = None
 
 
-def inject_stream(src, output_factory, signer, fps, log):
+def inject_stream(src, output_factory, signer, fps, log, *, on_video=None):
     pacer = StudioSeiPacer()
     video_tags = 0
     injected = 0
@@ -519,10 +519,11 @@ def inject_stream(src, output_factory, signer, fps, log):
             break
 
         out_data = tag_data
+        media_video = tag_header[0] == 9 and video_tag_accepts_sei(tag_data)
         if tag_header[0] == 9:
             video_tags += 1
             timestamp = int.from_bytes(tag_header[7:8] + tag_header[4:7], "big")
-            due = pacer.due(timestamp) if video_tag_accepts_sei(tag_data) else []
+            due = pacer.due(timestamp) if media_video else []
             if due:
                 hevc = bool(tag_data and (tag_data[0] & 0x80))
                 nals = []
@@ -561,6 +562,8 @@ def inject_stream(src, output_factory, signer, fps, log):
             dst.write(out_data)
             dst.write(struct.pack(">I", len(out_data) + 11))
             dst.flush()
+            if media_video and on_video is not None:
+                on_video()
         except (BrokenPipeError, OSError) as exc:
             log.write(f"[sei] output closed while writing FLV tag: {exc}\n")
             log.flush()
@@ -615,6 +618,18 @@ def _relay_once(args, signer, log):
     # down server-side, and leave the first real video writing into a
     # dead pipe.
     push_proc = None
+    activity_file = getattr(args, 'activity_file', '')
+    next_marker_update = 0
+
+    def mark_activity():
+        nonlocal next_marker_update
+        now = time.monotonic()
+        if now >= next_marker_update:
+            next_marker_update = now + 1
+            try:
+                Path(activity_file).touch()
+            except OSError:
+                pass
 
     def output_factory():
         nonlocal push_proc, dump_file
@@ -639,8 +654,14 @@ def _relay_once(args, signer, log):
         threading.Thread(target=pump_stderr, args=("listen", listen_proc, log), daemon=True).start()
 
     try:
-        inject_stream(input_stream, output_factory, signer, args.fps, log)
+        inject_stream(input_stream, output_factory, signer, args.fps, log,
+                      on_video=mark_activity if activity_file else None)
     finally:
+        if activity_file:
+            try:
+                Path(activity_file).unlink(missing_ok=True)
+            except OSError:
+                pass
         if dump_file is not None:
             try:
                 dump_file.close()
@@ -671,6 +692,7 @@ def main():
     parser.add_argument("--timeout", type=int, default=120)
     parser.add_argument("--log", default="")
     parser.add_argument("--error-report", default="")
+    parser.add_argument("--activity-file", default="")
     parser.add_argument("--dump-output-flv", default="")
     args = parser.parse_args()
 

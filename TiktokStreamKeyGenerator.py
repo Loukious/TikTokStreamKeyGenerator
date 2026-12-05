@@ -109,6 +109,7 @@ from Libs.client_profiles import (ClientImplementation, MOBILE_PLATFORMS, device
                                   mobile_record_defaults, normalize_device_type, switch_mobile_platform)
 from Libs.mobile_requests import create_room_form, MOBILE_BROADCAST_MODES, MOBILE_ORIENTATIONS
 from Libs.live_settings import CONTENT_DISCLOSURES, LiveSettings
+from Libs.desktop_tns import DesktopTnsReporter, relay_has_video, session_cookie
 from Libs.live_management import LiveManagement
 from Libs.live_management_ui import LiveManagementDialog
 from Libs.live_appeals import record_key as appeal_record_key
@@ -517,6 +518,7 @@ class Stream:
             self.s.headers.update(build_common_headers(self.s))
         self.roomId = ""
         self.streamId = ""
+        self.live_webcast_url = ""
         self.cookies_path = _normalize_configured_path(cookies_path or _configured_cookies_path())
         with open(self.cookies_path, "r", encoding="utf-8") as file:
             cookies_file = json.load(file)
@@ -1053,7 +1055,13 @@ class Stream:
 
         for index, candidate_url in enumerate(candidate_urls):
             try:
-                return self._request_json(method, candidate_url, **kwargs)
+                payload = self._request_json(method, candidate_url, **kwargs)
+                continuation = 'webcast/room/continue/'
+                if candidate_url.endswith(continuation) and isinstance(payload, dict):
+                    data = payload.get('data')
+                    if isinstance(data, dict) and data.get('room'):
+                        self.live_webcast_url = candidate_url[:-len(continuation)]
+                return payload
             except Exception as exc:
                 last_error = exc
                 if index >= len(candidate_urls) - 1 or not self._is_retryable_request_error(exc):
@@ -1235,6 +1243,7 @@ class Stream:
                 raise KeyError("stream_url")
             self._check_created_live_settings(streamInfo['data'], live_settings, previous_room_id,
                 device_id=device_id, install_id=install_id, priority_region=priority_region)
+            self.live_webcast_url = base_url
             return True
         except KeyError as exc:
             prompt = streamInfo.get("data", {}).get("prompts") or streamInfo.get("prompts")
@@ -3325,6 +3334,8 @@ class StreamKeyGeneratorWindow(AccentWindow):
         self.ffmpeg_proxy_log_file = None
         self.ffmpeg_proxy_log_path = ""
         self._proxy_error_reports = {}
+        self._proxy_activity_files = {}
+        self._desktop_tns = None
         self.local_proxy_port = LOCAL_PROXY_DEFAULT_PORT
         self.local_proxy_server_url = ""
         self.local_proxy_stream_key = LOCAL_PROXY_STREAM_KEY
@@ -5899,7 +5910,12 @@ class StreamKeyGeneratorWindow(AccentWindow):
             # Unique to this launch, so a prior crash cannot label a new one.
             report_path = log_path + '.' + secrets.token_hex(8) + '.error.json'
             self._proxy_error_reports[process_attribute] = report_path
-            command = [*command, '--error-report', report_path]
+            command = list(command)
+            if self.device_type == 'pc':
+                activity_file = log_path + '.' + secrets.token_hex(8) + '.activity'
+                self._proxy_activity_files[process_attribute] = activity_file
+                command += ['--activity-file', activity_file]
+            command += ['--error-report', report_path]
         log_file.write(
             "[proxy] command: "
             + " ".join(_mask_stream_url(str(part)) for part in command)
@@ -6051,6 +6067,9 @@ class StreamKeyGeneratorWindow(AccentWindow):
         return True
 
     def stop_ffmpeg_proxy(self, clear_status=True):
+        if self._desktop_tns is not None:
+            self._desktop_tns.stop()
+            self._desktop_tns = None
         processes = (
             (self.ffmpeg_proxy_process, self.ffmpeg_proxy_log_file),
             (self.ffmpeg_proxy_portrait_process, self.ffmpeg_proxy_portrait_log_file),
@@ -6060,8 +6079,9 @@ class StreamKeyGeneratorWindow(AccentWindow):
         self.local_proxy_active = False
         self.local_portrait_proxy_active = False
         self.local_proxy_starting = False
-        reports = tuple(self._proxy_error_reports.values())
+        reports = (*self._proxy_error_reports.values(), *self._proxy_activity_files.values())
         self._proxy_error_reports.clear()
+        self._proxy_activity_files.clear()
         self.ffmpeg_proxy_log_file = None
         self.ffmpeg_proxy_portrait_log_file = None
         cleanup = None
@@ -6078,6 +6098,28 @@ class StreamKeyGeneratorWindow(AccentWindow):
             self.ffmpeg_proxy_watch_timer.stop()
         self.refresh_stream_credentials_display()
         return cleanup
+
+    def start_desktop_tns(self, stream):
+        if self.device_type != 'pc' or not (self.current_room_id and self.current_anchor_id):
+            return
+        relays = []
+        processes = ['ffmpeg_proxy_process']
+        if self.dual_layout_active:
+            processes.append('ffmpeg_proxy_portrait_process')
+        for name in processes:
+            process = getattr(self, name)
+            activity = self._proxy_activity_files.get(name)
+            if process is None or not activity:
+                return
+            relays.append((process, activity))
+        cookie = session_cookie(stream)
+        if not cookie:
+            return
+        self._desktop_tns = DesktopTnsReporter(self.stream_factory(), self.current_room_id,
+            self.current_anchor_id, lambda: relay_has_video(relays), device_id=self.device_id,
+            install_id=self.install_id, priority_region=self.stream_priority_region,
+            room_host=stream.live_webcast_url, session_cookie=cookie)
+        self._desktop_tns.start()
 
     def check_ffmpeg_proxy_health(self):
         if self._foreground_task is not None:
@@ -6207,6 +6249,7 @@ class StreamKeyGeneratorWindow(AccentWindow):
                     "Could not start the local FFmpeg proxy:\n\n"
                     f"{exc}"
                 ) from exc
+            self.start_desktop_tns(stream)
 
         self.sync_realtime_stats_timer()
         self.sync_audience_safety_timer()
@@ -6276,6 +6319,8 @@ class StreamKeyGeneratorWindow(AccentWindow):
         previous_paused = self.is_paused
         self.is_live = bool(is_live)
         self.is_paused = bool(is_paused) if self.is_live else False
+        if self.is_live and self._desktop_tns is not None:
+            self._desktop_tns.set_paused(self.is_paused)
         if previous_live != self.is_live or previous_paused != self.is_paused:
             self.anchor_heartbeat_error_count = 0
         if not self.is_live:

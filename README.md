@@ -60,6 +60,8 @@ The supported streaming path is:
 3. OBS connects to the local RTMP address shown by the app, usually something like `rtmp://127.0.0.1:<port>/...`.
 4. The proxy receives the OBS stream, adds the stream metadata path TikTok expects, and forwards it to TikTok.
 
+In Desktop mode, the app sends signed TNS source reports to TikTok while the local proxy is forwarding video. Dual Layout waits for video on both relays. Batches default to 30 seconds and follow TikTok's configured intervals when available. Reports send fixed microphone values of `micro_sound: 100` and `has_microphones: true`. Other source and input fields unavailable to the relay use collection-disabled values. Reporting uses RapidAPI signing quota, and a failed report leaves streaming active.
+
 The real TikTok URL/key is not meant to be used directly in OBS. In current testing, TikTok closes direct OBS connections immediately, and using the real TikTok URL/key without the LIVE Studio-style stream metadata can lead to a LIVE visibility restriction for integrity/authenticity.
 
 The local proxy exists because TikTok LIVE Studio sends extra stream-side metadata while pushing video. OBS does not send that metadata by itself. The proxy lets OBS stay simple while the app handles the TikTok-specific stream wrapping before forwarding.
