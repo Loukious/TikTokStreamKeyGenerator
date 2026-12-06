@@ -12,7 +12,7 @@ except Exception:
 
 from .log_encrypt_codec import DEFAULT_LOG_ENCRYPT_KEY, log_encrypt
 from .mobile_device_gen import register_mobile_device_identifiers
-from .studio_release import fetch_live_studio_latest_version
+from .studio_release import fetch_live_studio_latest_version, studio_webcast_sdk_version
 from .domain_routing import (
     attach_webcast_ntp_t0,
     build_common_headers,
@@ -159,7 +159,7 @@ def _build_device_register_query_params(version, pc_uuid, pc_serial, browser_ver
         ("language", "en"),
         ("app_language", "en"),
         ("webcast_language", "en"),
-        ("webcast_sdk_version", version.replace(".", "")),
+        ("webcast_sdk_version", studio_webcast_sdk_version(version)),
         ("live_mode", "6"),
     ]
 

@@ -99,10 +99,10 @@ from Libs.domain_routing import (
     update_ntp_from_response,
 )
 from Libs.device_gen import (
-    fetch_live_studio_latest_version,
     register_desktop_device_identifiers,
     register_mobile_device_identifiers,
 )
+from Libs.studio_release import fetch_live_studio_latest_version, studio_webcast_sdk_version
 from Libs.signing_backend import signature_headers, is_development
 from Libs.ios_device_gen import register_ios_device_identifiers
 from Libs.client_profiles import (ClientImplementation, MOBILE_PLATFORMS, device_records,
@@ -731,7 +731,7 @@ class Stream:
             "app_language": "en",
             "webcast_language": "en",
             "priority_region": priority_region,
-            "webcast_sdk_version": version.replace(".", ""),
+            "webcast_sdk_version": studio_webcast_sdk_version(version),
             "live_mode": "6",
         }
 
@@ -837,6 +837,7 @@ class Stream:
                 'aid': self.client.aid, 'account_sdk_source': 'web',
                 'sdk_version': PASSPORT_WEB_SDK_VERSION,
                 'verifyFp': 'verify_' + str(self.client.record.get('device_id') or '0'),
+                'webcast_sdk_version': studio_webcast_sdk_version(self.getLiveStudioLatestVersion()),
             })
         else:
             params = self._studio_params(device_id=self.client.record.get('device_id', ''),
@@ -957,11 +958,15 @@ class Stream:
                     params[key] = common[key]
                 else:
                     params.pop(key, None)
+            path = urllib.parse.urlsplit(url).path
+            params.pop('webcast_sdk_version', None)
+            if path.startswith('/webcast/') and 'webcast_sdk_version' in common:
+                params['webcast_sdk_version'] = common['webcast_sdk_version']
             params.update(aid=self.client.aid, device_id=self.client.record.get('device_id', ''),
                           iid=self.client.record.get('install_id', ''), device_platform=common['device_platform'])
             for key in ('install_id', 'live_studio', 'multi_stream_scene', 'multi_stream_source'):
                 params.pop(key, None)
-            if urllib.parse.urlsplit(url).path.endswith('/webcast/room/create/') and str(params.get('live_mode')) == '6':
+            if path.endswith('/webcast/room/create/') and str(params.get('live_mode')) == '6':
                 params = dual_create_params(params)
             if common['device_platform'] in ('iphone', 'ipad'):
                 params.update(channel=common['channel'], app_name=common['app_name'])
@@ -1893,6 +1898,8 @@ class Stream:
             params = {**self._studio_params(device_id=device_id, install_id=install_id,
                                             priority_region=priority_region),
                       'violation_list_type': str(violation_list_type)}
+        else:
+            params['webcast_sdk_version'] = studio_webcast_sdk_version(self.getLiveStudioLatestVersion())
         url = self.getServerUrl() + "webcast/eco/violation_list/"
         payload = self._signed_get_json(
             url,
@@ -2126,6 +2133,7 @@ class Stream:
                 "account_sdk_source": "web",
                 "sdk_version": PASSPORT_WEB_SDK_VERSION,
                 "verifyFp": verify_fp,
+                "webcast_sdk_version": studio_webcast_sdk_version(version),
             }
         )
         account_payload = self._signed_get_json(
@@ -2547,7 +2555,7 @@ class LiveStudioBrowserLoginClient:
             "language": "en",
             "app_language": "en",
             "webcast_language": "en",
-            "webcast_sdk_version": self.version.replace(".", ""),
+            "webcast_sdk_version": studio_webcast_sdk_version(self.version),
             "live_mode": "6",
         }
 
@@ -2862,6 +2870,7 @@ def fetch_game_tags():
         t0_ms = attach_webcast_ntp_t0(headers)
         response = _http_get(
             url,
+            params={'webcast_sdk_version': studio_webcast_sdk_version(fetch_live_studio_latest_version())},
             headers=headers,
             timeout=15,
         )

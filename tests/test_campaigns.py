@@ -129,6 +129,8 @@ class CampaignTests(unittest.TestCase):
                  patch.object(stream, '_signed_get_json', return_value={'data': {'user_id_str': '99'}}) as get:
                 self.assertEqual(stream._campaign_account_id(), '99')
                 self.assertEqual(get.call_args.kwargs['params']['aid'], aid)
+                if kind == 'pc':
+                    self.assertEqual(get.call_args.kwargs['params']['webcast_sdk_version'], '1402')
             with patch.object(gui, 'build_endpoint', return_value='https://api.test/'), \
                  patch.object(stream, '_signed_get_json', return_value={'data': {}}):
                 with self.assertRaises(RuntimeError):

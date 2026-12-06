@@ -13,6 +13,22 @@ MOBILE_PLATFORMS = (('Android', 'android'), ('iPhone', 'iphone'), ('iPad', 'ipad
 IOS_APP_VERSION = '46.5.0'
 IOS_SDK_VERSION = 'v05.02.09-ov-iOS'
 
+# The Webcast SDK uses a version series independent of the TikTok app.
+_ANDROID_WEBCAST_SDK_VERSIONS = {'47.9.3': '4700', '48.0.4': '4710'}
+_IOS_WEBCAST_SDK_VERSIONS = {'46.5.0': '4560'}
+
+
+def _mobile_webcast_sdk_version(record, platform):
+    request_params = record.get('request_params')
+    override = request_params.get('webcast_sdk_version') if isinstance(request_params, dict) else None
+    if isinstance(override, (str, int, float)):
+        value = str(override).strip()
+        if value:
+            return value
+    if platform == 'android':
+        return _ANDROID_WEBCAST_SDK_VERSIONS.get(str(record['app_version']), '')
+    return _IOS_WEBCAST_SDK_VERSIONS.get(str(record.get('app_version', IOS_APP_VERSION)), '')
+
 
 def signing_implementation(kind, record=None):
     if kind == 'mobile' and mobile_platform(record or {}) != 'android':
@@ -180,8 +196,12 @@ class ClientImplementation:
                                  implementation=signing_implementation(self.kind, self.record), device_profile=self.record)
 
     def mobile_params(self, *, device_id, install_id, priority_region=''):
-        if mobile_platform(self.record) != 'android':
+        platform = mobile_platform(self.record)
+        webcast_sdk_version = _mobile_webcast_sdk_version(self.record, platform)
+        if platform != 'android':
             params = ios_request_params(self.record)
+            if webcast_sdk_version:
+                params['webcast_sdk_version'] = webcast_sdk_version
             params.update(device_id=str(device_id), iid=str(install_id),
                           language='en', app_language='en', webcast_language='en')
             fp = self.record.get('fingerprint', {})
@@ -216,6 +236,10 @@ class ClientImplementation:
             if value:
                 params[dest] = str(value)
         params.update(self.record.get('request_params', {}))
+        if webcast_sdk_version:
+            params['webcast_sdk_version'] = webcast_sdk_version
+        else:
+            params.pop('webcast_sdk_version', None)
         # The resolved/explicit request context wins over a stale profile capture.
         region = country_code(priority_region or params.get('priority_region'))
         if region:

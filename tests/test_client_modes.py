@@ -265,6 +265,7 @@ class ModeTests(unittest.TestCase):
         self.assertEqual(params['version_code'], '470903')
         self.assertEqual(params['manifest_version_code'], '2024709030')
         self.assertEqual(params['update_version_code'], '2024709030')
+        self.assertEqual(params['webcast_sdk_version'], '4700')
 
     def test_android_app_and_build_versions_stay_distinct(self):
         record = mobile_record_defaults({'app_version': '47.2.5', 'version_code': '2024702050',
@@ -274,6 +275,23 @@ class ModeTests(unittest.TestCase):
         self.assertEqual((params['manifest_version_code'], params['update_version_code']),
                          ('2024702050', '2024702050'))
         self.assertEqual(record['version_code'], '2024702050')
+        self.assertNotIn('webcast_sdk_version', params)
+
+    def test_mobile_webcast_sdk_versions_and_profile_overrides(self):
+        cases = (
+            ('android', '48.0.4', None, '4710'),
+            ('android', '48.0.4', ' ', '4710'),
+            ('android', '49.0.0', ' 4990 ', '4990'),
+            ('iphone', '46.5.0', 4991, '4991'),
+            ('ipad', '47.0.0', 4992, '4992'),
+            ('ipad', '47.0.0', None, None),
+        )
+        for platform, version, override, expected in cases:
+            with self.subTest(platform=platform, version=version, override=override):
+                record = mobile_record_defaults({'mobile_platform': platform, 'app_version': version,
+                                                 'request_params': {'webcast_sdk_version': override}})
+                params = ClientImplementation('mobile', record).mobile_params(device_id='333', install_id='444')
+                self.assertEqual(params.get('webcast_sdk_version'), expected)
 
     def test_other_mobile_endpoints_sign_corrected_common_query(self):
         cases = (
@@ -295,13 +313,18 @@ class ModeTests(unittest.TestCase):
             for method, path in cases:
                 with self.subTest(path=path):
                     stream._request_json(method, 'https://example.test/' + path,
-                        params={'version_code': '2024709030', 'device_platform': 'PC'},
+                        params={'version_code': '2024709030', 'device_platform': 'PC',
+                                'webcast_sdk_version': '1402'},
                         data=b'{}' if method == 'POST' else None)
                     query = parse_qs(urlsplit(sign.call_args.kwargs['url']).query)
                     self.assertEqual(query['device_platform'], ['android'])
                     self.assertEqual(query['version_code'], ['470903'])
                     self.assertEqual(query['manifest_version_code'], ['2024709030'])
                     self.assertEqual(query['update_version_code'], ['2024709030'])
+                    if path.startswith('passport/'):
+                        self.assertNotIn('webcast_sdk_version', query)
+                    else:
+                        self.assertEqual(query['webcast_sdk_version'], ['4700'])
 
     def test_ios_selection_persists_and_blocks_unverified_dual_mode(self):
         w = self.window()
@@ -333,13 +356,18 @@ class ModeTests(unittest.TestCase):
                 for path in ('webcast/room/create/', 'webcast/room/ping/anchor/', 'passport/account/info/v2/'):
                     stream._request_json('POST', 'https://example.test/' + path,
                         params={'version_code': 'old', 'device_platform': 'windows', 'channel': 'studio',
-                                'manifest_version_code': 'old', 'os_api': '37', 'live_mode': '6'}, data=b'title=test')
+                                'manifest_version_code': 'old', 'os_api': '37', 'live_mode': '6',
+                                'webcast_sdk_version': '4700'}, data=b'title=test')
                     query = parse_qs(urlsplit(sign.call_args.kwargs['url']).query)
                     self.assertEqual(query['device_platform'], [platform])
                     self.assertEqual(query['version_name'], ['46.5.0'])
                     self.assertEqual(query['version_code'], ['460500'])
                     self.assertEqual(query['channel'], ['TestFlight_online'])
                     self.assertEqual(query['iid'], ['444'])
+                    if path.startswith('passport/'):
+                        self.assertNotIn('webcast_sdk_version', query)
+                    else:
+                        self.assertEqual(query['webcast_sdk_version'], ['4560'])
                     for key in ('os_api', 'manifest_version_code', 'ttnet_version', 'live_mode'):
                         self.assertNotIn(key, query)
                     self.assertEqual(sign.call_args.kwargs['body'], b'title=test')

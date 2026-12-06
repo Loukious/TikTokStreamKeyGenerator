@@ -19,6 +19,10 @@ CHECK_INTERVAL = 15 * 60
 RETRY_INTERVAL = 60
 
 
+def studio_webcast_sdk_version(version):
+    return version.replace('.', '')
+
+
 def _version_key(version):
     if not isinstance(version, str) or not re.fullmatch(r'[0-9]{1,8}(?:\.[0-9]{1,8}){2,3}', version):
         return ()

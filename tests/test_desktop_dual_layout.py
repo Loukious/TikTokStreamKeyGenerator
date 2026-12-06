@@ -84,6 +84,19 @@ class StudioThresholdTests(unittest.TestCase):
             allowed='1', dual_canvas_used='false'))['dual_layout_unlocked'])
 
 
+class GameCatalogTests(unittest.TestCase):
+    def test_catalog_sends_current_studio_sdk_version(self):
+        with patch.object(gui, 'resolve_webcast_base_url', return_value='https://webcast.test/'), \
+             patch.object(gui, 'build_common_headers', return_value={}), \
+             patch.object(gui, 'fetch_live_studio_latest_version', return_value='1.41.2'), \
+             patch.object(gui, '_http_get') as request:
+            request.return_value.headers = {}
+            request.return_value.json.return_value = {'data': {'game_tag_list': [{'id': 1, 'show_name': 'Game'}]}}
+            self.assertEqual(gui.fetch_game_tags(), {1: 'Game'})
+            self.assertEqual(request.call_args.args, ('https://webcast.test/webcast/room/hashtag/list/',))
+            self.assertEqual(request.call_args.kwargs['params'], {'webcast_sdk_version': '1412'})
+
+
 class DesktopAccountTests(unittest.TestCase):
     setUpClass = classmethod(modes.ModeTests.setUpClass.__func__)
     setUp = modes.ModeTests.setUp
@@ -164,6 +177,8 @@ class DesktopAccountTests(unittest.TestCase):
             info = stream.getAccountInfo('333', '444')
             self.assertTrue(info['dual_layout_unlocked'])
             self.assertTrue(get.call_args.args[0].endswith('/webcast/game/studio/setting/'))
+            self.assertTrue(all(call.kwargs['params']['webcast_sdk_version'] == '1402'
+                                for call in get.call_args_list))
             stream._signed_post_json.assert_not_called()
             w = self.window()
             w.dual_layout_output.setToolTip('Old new-user restriction')
@@ -181,6 +196,15 @@ class DesktopAccountTests(unittest.TestCase):
             request = stream._signed_post_json.call_args
             self.assertTrue(request.args[0].endswith('/webcast/game/basic/list_check/'))
             self.assertEqual(request.kwargs['payload'], {'item_name': ['source_access_whitelist']})
+
+    def test_studio_violation_list_uses_current_sdk_version(self):
+        with self.stream() as stream, patch.object(stream, 'getLiveStudioLatestVersion', return_value='1.41.2'), \
+             patch.object(stream, '_signed_get_json', return_value={'status_code': 0, 'data': {}}) as get:
+            for kind in (0, 1):
+                stream.getEcoViolationList('333', '444', violation_list_type=kind)
+                self.assertEqual(get.call_args.kwargs['params'], {
+                    'aid': '8311', 'device_id': '333', 'iid': '444', 'violation_list_type': str(kind),
+                    'webcast_sdk_version': '1412'})
 
     def test_failed_gui_refresh_clears_a_previous_capability_result(self):
         w = self.window()

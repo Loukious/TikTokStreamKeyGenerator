@@ -222,6 +222,7 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(client.signature_builder.call_args.kwargs['params'], query)
         self.assertIn('cursor=resume%20cursor', query)
         self.assertIn('internal_ext=extension%20%2B%20test', query)
+        self.assertNotIn('webcast_sdk_version=', query)
         self.assertEqual(args.kwargs['headers']['X-Argus'], 'fixture-signature')
         self.assertFalse(args.kwargs['allow_redirects'])
         stream.s.post.assert_not_called()
@@ -253,6 +254,8 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(len(cursors), 2)
         self.assertEqual(cursors[1], 'header-cursor')
         self.assertEqual(client.connector.call_count, 2)
+        for call in client.connector.call_args_list:
+            self.assertIn('webcast_sdk_version=1.3.0', call.args[0])
         self.assertEqual(sum(len(c.args[0]) for c in client.on_messages.call_args_list), 1)
         sent_types = [chat._text(chat.fields(c.args[0]), 7) for c in first.send.call_args_list]
         self.assertEqual(sent_types, ['hb', 'ack'])
