@@ -157,6 +157,18 @@ def _is_http_connection_error(exc):
     return isinstance(exc, tuple(connection_types))
 
 
+def _is_http_dns_error(exc):
+    if curl_exceptions is not None and isinstance(exc, curl_exceptions.DNSError):
+        return True
+    if isinstance(exc, requests.ConnectionError):
+        cause = exc.__cause__ or exc.__context__
+        while cause is not None:
+            if isinstance(cause, socket.gaierror):
+                return True
+            cause = cause.__cause__ or cause.__context__
+    return False
+
+
 TOPICS = {
     "5": "Gaming",
     "6": "Music",
@@ -519,6 +531,7 @@ class Stream:
         self.roomId = ""
         self.streamId = ""
         self.live_webcast_url = ""
+        self._webcast_dns_fallback_url = ""
         self.cookies_path = _normalize_configured_path(cookies_path or _configured_cookies_path())
         with open(self.cookies_path, "r", encoding="utf-8") as file:
             cookies_file = json.load(file)
@@ -735,7 +748,7 @@ class Stream:
             "live_mode": "6",
         }
 
-    def _webcast_candidate_urls(self, url, priority_region=""):
+    def _webcast_candidate_urls(self, url, priority_region="", *, include_dispatch=False):
         split = urllib.parse.urlsplit(url)
         current_host = split.netloc
         if not current_host or "webcast" not in current_host:
@@ -744,9 +757,9 @@ class Stream:
         # Do not route Webcast by priority_region. Live Studio gets the real IDC
         # from TNC/domain dispatch and session cookies. For alisg accounts, forcing
         # priority_region=fr to no1a produces HTTP 403 on heartbeat/safety endpoints.
-        hosts = []
+        hosts = [urllib.parse.urlsplit(self._webcast_dns_fallback_url).netloc]
         try:
-            hosts.extend(resolve_webcast_host_candidates(self.s))
+            hosts.extend(resolve_webcast_host_candidates(self.s, include_dispatch=include_dispatch))
         except Exception:
             pass
         hosts.append(current_host)
@@ -1051,27 +1064,42 @@ class Stream:
                 action=f"{method} {url}",
             ) from exc
 
-    def _request_json_with_webcast_fallback(self, method, url, **kwargs):
-        candidate_urls = self._webcast_candidate_urls(
-            url,
-            priority_region=(kwargs.get("params") or {}).get("priority_region", ""),
-        )
+    def _request_json_with_webcast_fallback(self, method, url, *, dns_only=False, **kwargs):
+        if dns_only:
+            kwargs["allow_redirects"] = False
+        phases = ("original", "account", "dispatch") if dns_only else ("account", "dispatch")
+        priority_region = (kwargs.get("params") or {}).get("priority_region", "")
+        attempted = set()
+        dns_failed = False
         last_error = None
 
-        for index, candidate_url in enumerate(candidate_urls):
-            try:
-                payload = self._request_json(method, candidate_url, **kwargs)
-                continuation = 'webcast/room/continue/'
-                if candidate_url.endswith(continuation) and isinstance(payload, dict):
+        for phase in phases:
+            if phase == "dispatch" and not dns_failed:
+                break
+            candidate_urls = [url] if phase == "original" else self._webcast_candidate_urls(
+                url, priority_region=priority_region, include_dispatch=phase == "dispatch")
+            for candidate_url in candidate_urls:
+                if candidate_url in attempted:
+                    continue
+                attempted.add(candidate_url)
+                try:
+                    payload = self._request_json(method, candidate_url, **kwargs)
+                except Exception as exc:
+                    dns_error = _is_http_dns_error(exc)
+                    if not dns_error and (dns_only or not self._is_retryable_request_error(exc)):
+                        raise
+                    dns_failed |= dns_error
+                    last_error = exc
+                    continue
+
+                base_url = urllib.parse.urljoin(candidate_url, "/")
+                if dns_failed:
+                    self._webcast_dns_fallback_url = base_url
+                if candidate_url.endswith('webcast/room/continue/') and isinstance(payload, dict):
                     data = payload.get('data')
                     if isinstance(data, dict) and data.get('room'):
-                        self.live_webcast_url = candidate_url[:-len(continuation)]
+                        self.live_webcast_url = base_url
                 return payload
-            except Exception as exc:
-                last_error = exc
-                if index >= len(candidate_urls) - 1 or not self._is_retryable_request_error(exc):
-                    raise
-                continue
 
         if last_error:
             raise last_error
@@ -1192,6 +1220,7 @@ class Stream:
         if thumbnail_path:
             uri = self.uploadThumbnail(thumbnail_path, base_url, params)
             data["cover_uri"] = uri
+            base_url = self._webcast_dns_fallback_url or base_url
 
         if mobile_dual:
             params = dual_create_params(params)
@@ -1211,12 +1240,13 @@ class Stream:
         }
         request_headers.update(self._store_region_headers())
 
-        streamInfo = self._request_json(
+        streamInfo = self._request_json_with_webcast_fallback(
             "POST",
             base_url + "webcast/room/create/",
             params=params,
             data=body_encoded,
             headers=request_headers,
+            dns_only=True,
         )
         self.lastCreateStreamResponse = streamInfo
         if mobile_dual:
@@ -1241,6 +1271,7 @@ class Stream:
             self.multiStreamId = secondary_stream_id(room)
             self._check_created_live_settings(room, live_settings, previous_room_id,
                 device_id=device_id, install_id=install_id, priority_region=priority_region)
+            self.live_webcast_url = self._webcast_dns_fallback_url or base_url
             return True
 
         try:
@@ -1248,7 +1279,7 @@ class Stream:
                 raise KeyError("stream_url")
             self._check_created_live_settings(streamInfo['data'], live_settings, previous_room_id,
                 device_id=device_id, install_id=install_id, priority_region=priority_region)
-            self.live_webcast_url = base_url
+            self.live_webcast_url = self._webcast_dns_fallback_url or base_url
             return True
         except KeyError as exc:
             prompt = streamInfo.get("data", {}).get("prompts") or streamInfo.get("prompts")
@@ -2099,7 +2130,7 @@ class Stream:
         }
 
     def getServerUrl(self):
-        return resolve_webcast_base_url(self.s)
+        return self._webcast_dns_fallback_url or resolve_webcast_base_url(self.s)
 
     def getAccountInfo(self, device_id="", install_id="", priority_region="", last_time_hashtag_id="5"):
         if self.client.kind == 'mobile':
@@ -2321,12 +2352,13 @@ class Stream:
         }
         request_headers.update(self._store_region_headers())
 
-        thumbnailInfo = self._request_json(
+        thumbnailInfo = self._request_json_with_webcast_fallback(
             "POST",
             base_url + "webcast/room/upload/image/",
             params=params,
             data=multipart_body,
             headers=request_headers,
+            dns_only=True,
         )
 
         return thumbnailInfo.get("data", {}).get("uri", "")

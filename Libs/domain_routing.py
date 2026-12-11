@@ -1,6 +1,8 @@
 import time
 import os
 import re
+from collections import OrderedDict
+from threading import Lock
 
 import requests
 try:
@@ -8,6 +10,7 @@ try:
 except Exception:
     curl_requests = None
 
+from .region_context import session_key
 from .studio_release import fetch_live_studio_latest_version
 
 
@@ -30,6 +33,21 @@ def _new_http_session():
     return requests.session()
 
 
+_DEFAULT_TNC_DISCOVERY_ENDPOINTS = (
+    "https://tnc0-normal-alisg.tiktokv.com/get_domains/v4/",
+    "https://tnc16-platform-useast1a.tiktokv.com/get_domains/v4/",
+    "https://tnc16-platform-alisg.tiktokv.com/get_domains/v4/",
+)
+_STUDIO_EU_TNC_ENDPOINTS = (
+    "https://tnc16-normal-no1a.tiktokv.eu/get_domains/v4/",
+    "https://tnc16-normal-useastred.tiktokv.eu/get_domains/v4/",
+)
+_STUDIO_US_TNC_ENDPOINTS = (
+    "https://tnc16-normal-useast8.tiktokv.us/get_domains/v4/",
+    "https://tnc16-normal-useast5.tiktokv.us/get_domains/v4/",
+)
+
+
 def _load_tnc_endpoints():
     configured_endpoints = os.getenv("TIKTOK_TNC_ENDPOINTS", "").strip()
     if configured_endpoints:
@@ -37,11 +55,7 @@ def _load_tnc_endpoints():
         if endpoints:
             return tuple(endpoints)
 
-    return (
-        "https://tnc0-normal-alisg.tiktokv.com/get_domains/v4/",
-        "https://tnc16-platform-useast1a.tiktokv.com/get_domains/v4/",
-        "https://tnc16-platform-alisg.tiktokv.com/get_domains/v4/",
-    )
+    return _DEFAULT_TNC_DISCOVERY_ENDPOINTS
 
 
 TNC_DISCOVERY_ENDPOINTS = _load_tnc_endpoints()
@@ -53,12 +67,15 @@ TNC_DISCOVERY_PARAMS = {
     "tnc_src": "6",
 }
 
-_DISPATCH_CACHE = {
-    "fetched_at": 0.0,
-    "strategy_maps": None,
-}
-
+_DISPATCH_CACHE = OrderedDict()
+_DISPATCH_CACHE_LOCK = Lock()
 _CACHE_TTL_SECONDS = 300
+_CACHE_RETRY_SECONDS = 30
+
+_STUDIO_WEBCAST_HOST = "webcast.tiktokv.com"
+_NORMAL_WEBCAST_HOST = "webcast-normal.tiktokv.com"
+_STUDIO_BOOT_WEBCAST_HOST = "webcast-boot.tiktokv.com"
+_WEBCAST_SEEDS = (_NORMAL_WEBCAST_HOST, _STUDIO_WEBCAST_HOST, "webcast16-normal.tiktokv.com")
 
 _NTP_SYNC_STATE = {
     "time_updated": False,
@@ -207,7 +224,7 @@ def _tnc_discovery_params(session):
 
 def _fetch_strategy_maps(session, timeout):
     headers = build_common_headers(session)
-    for endpoint in TNC_DISCOVERY_ENDPOINTS:
+    for endpoint in _tnc_discovery_endpoints(session):
         try:
             response = session.get(
                 endpoint,
@@ -234,19 +251,29 @@ def _get_strategy_maps(session, timeout=12):
         maps = _fetch_strategy_maps(session, timeout)
         session._tiktok_dispatch_cache = {'fetched_at': time.time(), 'strategy_maps': maps}
         return maps
-    now = time.time()
-    cached = _DISPATCH_CACHE.get("strategy_maps")
-    cached_at = _DISPATCH_CACHE.get("fetched_at", 0.0)
-    if cached and now - cached_at < _CACHE_TTL_SECONDS:
-        return cached
+    def cookie_value(name):
+        return _session_cookie_value(session, name) or ""
 
+    routing_cookies = tuple(cookie_value(name) for name in ("store-idc", "tt-target-idc", "store-country-code"))
+    key = (session_key("", "pc", cookie_value), routing_cookies)
+    with _DISPATCH_CACHE_LOCK:
+        expires_at, cached = _DISPATCH_CACHE.get(key, (0, []))
+        if time.monotonic() < expires_at:
+            _DISPATCH_CACHE.move_to_end(key)
+            return cached
     fresh_maps = _fetch_strategy_maps(session, timeout)
-    if fresh_maps:
-        _DISPATCH_CACHE["strategy_maps"] = fresh_maps
-        _DISPATCH_CACHE["fetched_at"] = now
-        return fresh_maps
-
-    return cached or []
+    with _DISPATCH_CACHE_LOCK:
+        expires_at, cached = _DISPATCH_CACHE.get(key, (0, []))
+        now = time.monotonic()
+        if not fresh_maps and now < expires_at:
+            return cached
+        maps = fresh_maps or cached
+        ttl = _CACHE_TTL_SECONDS if fresh_maps else _CACHE_RETRY_SECONDS
+        _DISPATCH_CACHE[key] = (now + ttl, maps)
+        _DISPATCH_CACHE.move_to_end(key)
+        while len(_DISPATCH_CACHE) > 128:
+            _DISPATCH_CACHE.popitem(last=False)
+    return maps
 
 
 def _session_cookie_value(session, name):
@@ -329,6 +356,21 @@ def _authenticated_idc_segment(session):
     return _canonical_idc_segment(_session_cookie_value(session, "store-idc"))
 
 
+def _tnc_discovery_endpoints(session):
+    if (TNC_DISCOVERY_ENDPOINTS != _DEFAULT_TNC_DISCOVERY_ENDPOINTS
+            or getattr(session, "_tiktok_tnc_params", None) is not None):
+        return TNC_DISCOVERY_ENDPOINTS
+    idc = _authenticated_idc_segment(session)
+    target_idc = str(_session_cookie_value(session, "tt-target-idc") or "").strip().lower()
+    store_country = str(_session_cookie_value(session, "store-country-code") or "").strip().lower()
+    suffix = _suffix_for_idc(idc, target_idc, store_country)
+    if idc in {"us-eastred", "useastred"} or suffix == "tiktokv.eu":
+        return (*_STUDIO_EU_TNC_ENDPOINTS, *TNC_DISCOVERY_ENDPOINTS)
+    if suffix == "tiktokv.us" or (not idc and (target_idc.startswith("useast") or store_country == "us")):
+        return (*_STUDIO_US_TNC_ENDPOINTS, *TNC_DISCOVERY_ENDPOINTS)
+    return TNC_DISCOVERY_ENDPOINTS
+
+
 def _authenticated_webcast_host(session):
     idc_segment = _authenticated_idc_segment(session)
     if not idc_segment:
@@ -370,10 +412,58 @@ def _authenticated_api_host(session):
     return _canonicalize_tiktok_host(f"api16-normal-{idc_segment}.{suffix}")
 
 
+def _dispatch_strategy_maps(session, timeout):
+    if session is not None:
+        return _get_strategy_maps(session, timeout=timeout)
+
+    client = _new_http_session()
+    try:
+        return _get_strategy_maps(client, timeout=timeout)
+    finally:
+        client.close()
+
+
+def _resolve_dispatched_host(seed_host, strategy_maps, max_hops=8):
+    current_host = seed_host
+    for _ in range(max_hops):
+        next_host = None
+        for strategy_map in strategy_maps:
+            candidate = strategy_map.get(current_host)
+            if candidate:
+                next_host = _canonicalize_tiktok_host(candidate)
+                break
+
+        if not next_host or next_host == current_host:
+            break
+        current_host = next_host
+
+    return current_host
+
+
+def _studio_webcast_host_candidates(session, timeout, *, include_dispatch=False, max_hops=8):
+    try:
+        strategy_maps = _dispatch_strategy_maps(session, timeout)
+    except Exception:
+        strategy_maps = []
+
+    dispatched = []
+    for seed in _WEBCAST_SEEDS:
+        host = _resolve_dispatched_host(seed, strategy_maps, max_hops)
+        if host != seed and re.fullmatch(r"webcast[a-z0-9.-]*\.(?:tiktokv\.(?:com|us|eu)|tiktok\.com)", host):
+            dispatched.append(host)
+
+    regional = _region_webcast_host(session)
+    if include_dispatch:
+        return _dedupe_hosts([*dispatched, regional, _STUDIO_BOOT_WEBCAST_HOST, *_WEBCAST_SEEDS])
+    return _dedupe_hosts([dispatched[0] if dispatched else None, regional]) or [_STUDIO_BOOT_WEBCAST_HOST]
+
+
 def resolve_host(seed_host, session=None, timeout=12, max_hops=8):
     seed_host = _canonicalize_tiktok_host(seed_host)
 
-    if seed_host in {"webcast-normal.tiktokv.com", "webcast.tiktokv.com"}:
+    if seed_host in {_NORMAL_WEBCAST_HOST, _STUDIO_WEBCAST_HOST}:
+        if getattr(session, "_tiktok_tnc_params", None) is None:
+            return _studio_webcast_host_candidates(session, timeout, max_hops=max_hops)[0]
         authenticated_host = _authenticated_webcast_host(session)
         if authenticated_host:
             return authenticated_host
@@ -383,28 +473,7 @@ def resolve_host(seed_host, session=None, timeout=12, max_hops=8):
         if authenticated_host:
             return authenticated_host
 
-    close_session = session is None
-    client = session if session is not None else _new_http_session()
-    try:
-        strategy_maps = _get_strategy_maps(client, timeout=timeout)
-
-        current_host = seed_host
-        for _ in range(max_hops):
-            next_host = None
-            for strategy_map in strategy_maps:
-                candidate = strategy_map.get(current_host)
-                if candidate:
-                    next_host = _canonicalize_tiktok_host(candidate)
-                    break
-
-            if not next_host or next_host == current_host:
-                break
-            current_host = next_host
-
-        return _canonicalize_tiktok_host(current_host)
-    finally:
-        if close_session:
-            client.close()
+    return _resolve_dispatched_host(seed_host, _dispatch_strategy_maps(session, timeout), max_hops)
 
 
 def _dedupe_hosts(hosts):
@@ -425,7 +494,10 @@ def build_endpoint(seed_host, path, session=None, timeout=12):
 
 
 def resolve_webcast_base_url(session=None, timeout=12):
-    host = resolve_host("webcast-normal.tiktokv.com", session=session, timeout=timeout)
+    if getattr(session, "_tiktok_tnc_params", None) is None:
+        host = resolve_host(_STUDIO_WEBCAST_HOST, session=session, timeout=timeout)
+    else:
+        host = resolve_host(_NORMAL_WEBCAST_HOST, session=session, timeout=timeout)
     return f"https://{host}/"
 
 
@@ -461,27 +533,23 @@ def resolve_api_host_candidates(session=None, timeout=12):
     return _dedupe_hosts(candidates)
 
 
-def resolve_webcast_host_candidates(session=None, timeout=12):
+def resolve_webcast_host_candidates(session=None, timeout=12, *, include_dispatch=False):
+    if getattr(session, "_tiktok_tnc_params", None) is None:
+        return _studio_webcast_host_candidates(session, timeout, include_dispatch=include_dispatch)
+
     # Prefer the account/IDC route over UI region. A user may choose priority_region=fr
     # while their logged-in session is stored in alisg; forcing no1a causes 403s.
     authenticated = _authenticated_webcast_host(session)
-    if authenticated:
-        return _dedupe_hosts([authenticated, _region_webcast_host(session)])
+    regional = _region_webcast_host(session)
+    if authenticated and not include_dispatch:
+        return _dedupe_hosts([authenticated, regional])
 
-    candidates = []
-    seed_candidates = [
-        "webcast-normal.tiktokv.com",
-        "webcast.tiktokv.com",
-        "webcast16-normal.tiktokv.com",
-    ]
+    try:
+        strategy_maps = _dispatch_strategy_maps(session, timeout)
+    except Exception:
+        strategy_maps = []
+    dispatched = [_resolve_dispatched_host(seed, strategy_maps) for seed in _WEBCAST_SEEDS]
 
-    for seed_host in seed_candidates:
-        try:
-            candidates.append(resolve_host(seed_host, session=session, timeout=timeout))
-        except Exception:
-            candidates.append(seed_host)
-
-    # Region-based fallback is last-resort only, never first.
-    candidates.append(_region_webcast_host(session))
-
-    return _dedupe_hosts(candidates)
+    if include_dispatch:
+        return _dedupe_hosts([authenticated, regional, *dispatched, *_WEBCAST_SEEDS])
+    return _dedupe_hosts([*dispatched, regional])

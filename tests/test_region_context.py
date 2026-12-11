@@ -3,9 +3,10 @@ import hashlib
 import json
 from pathlib import Path
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import tests.test_client_modes as modes
+from Libs import domain_routing as routing
 from Libs import region_context as regions
 
 gui = modes.gui
@@ -114,6 +115,104 @@ class RegionTests(unittest.TestCase):
             stream.getCreateRoomInfo('111', '222')
         self.assertEqual(sum('/region_check/' in url for url, _ in calls), 1)
         self.assertTrue(all(params['priority_region'] == 'tn' for url, params in calls if '/create_info/' in url))
+
+    def test_create_retries_unresolvable_idc_using_account_region(self):
+        stream = self.stream()
+        stream.s.cookies.update({'store-idc': 'us-eastred', 'store-country-code': 'de'})
+        response = Mock(status_code=200, headers={})
+        response.json.return_value = {
+            'status_code': 0, 'data': {
+                'id_str': '123', 'stream_id_str': '456',
+                'stream_url': {'rtmp_push_url': 'rtmp://example.test/live/fixture'},
+            },
+        }
+        dns_error = gui.curl_exceptions.DNSError('Could not resolve host', code=6)
+        with patch.object(stream.s, 'request', side_effect=[dns_error, response]) as request, \
+                patch.object(gui, '_build_signature_headers', return_value={}), \
+                patch.object(routing, '_get_strategy_maps', return_value=[
+                    {'webcast-normal.tiktokv.com': 'webcast-stale.tiktokv.eu'}]) as dispatch:
+            self.assertTrue(stream.createStream('Fixture', '5', priority_region='de'))
+        self.assertEqual([call.kwargs['url'] for call in request.call_args_list], [
+            'https://webcast-stale.tiktokv.eu/webcast/room/create/',
+            'https://webcast16-normal-no1a.tiktokv.eu/webcast/room/create/',
+        ])
+        self.assertTrue(all(call.kwargs['allow_redirects'] is False for call in request.call_args_list))
+        self.assertEqual(stream.live_webcast_url, 'https://webcast16-normal-no1a.tiktokv.eu/')
+        self.assertEqual(stream.getServerUrl(), stream.live_webcast_url)
+        self.assertEqual(dispatch.call_count, 2)
+
+    def test_studio_uses_ttnet_route_instead_of_constructing_host_from_store_idc(self):
+        europe = self.stream()
+        europe.s.cookies.update({'store-idc': 'us-eastred', 'tt-target-idc': 'eu-ttp2',
+                                 'store-country-code': 'fr'})
+        asia = self.stream()
+        asia.s.cookies.update({'store-idc': 'alisg', 'tt-target-idc': 'alisg'})
+        united_states = self.stream()
+        united_states.s.cookies.update({'store-idc': 'useast5', 'tt-target-idc': 'useast5',
+                                        'store-country-code': 'us'})
+        self.assertEqual(routing._tnc_discovery_endpoints(europe.s)[0],
+                         'https://tnc16-normal-no1a.tiktokv.eu/get_domains/v4/')
+        self.assertEqual(routing._tnc_discovery_endpoints(asia.s), routing.TNC_DISCOVERY_ENDPOINTS)
+        self.assertEqual(routing._tnc_discovery_endpoints(united_states.s)[0],
+                         'https://tnc16-normal-useast8.tiktokv.us/get_domains/v4/')
+        with patch.dict(routing._DISPATCH_CACHE, clear=True), \
+                patch.object(routing, '_fetch_strategy_maps', side_effect=[
+                    [{'webcast-normal.tiktokv.com': 'webcast16-normal-no1a.tiktokv.eu'}],
+                    [{'webcast-normal.tiktokv.com': 'webcast16-normal-c-alisg.tiktokv.com'}],
+                    [{'webcast-normal.tiktokv.com': 'webcast16-normal-useast5.tiktokv.us'}],
+                ]) as dispatch:
+            self.assertEqual(europe.getServerUrl(), 'https://webcast16-normal-no1a.tiktokv.eu/')
+            self.assertEqual(asia.getServerUrl(), 'https://webcast16-normal-c-alisg.tiktokv.com/')
+            self.assertEqual(united_states.getServerUrl(), 'https://webcast16-normal-useast5.tiktokv.us/')
+            self.assertEqual(europe.getServerUrl(), 'https://webcast16-normal-no1a.tiktokv.eu/')
+            self.assertEqual(dispatch.call_count, 3)
+
+    def test_studio_uses_bundled_boot_host_when_no_dispatched_route_is_available(self):
+        stream = self.stream()
+        with patch.object(routing, '_get_strategy_maps', return_value=[
+                {'webcast-normal.tiktokv.com': 'webcast.example.invalid'}]):
+            self.assertEqual(stream.getServerUrl(), 'https://webcast-boot.tiktokv.com/')
+
+    def test_create_stops_on_timeout_or_http_failure_after_dns_fallback(self):
+        for uncertain in (gui.curl_exceptions.Timeout('Read timed out'),
+                          gui.WebcastError('HTTP 503', status_code=503)):
+            with self.subTest(error=uncertain):
+                stream = self.stream()
+                stream.s.cookies.update({'store-idc': 'us-eastred', 'store-country-code': 'de'})
+                dns_error = gui.curl_exceptions.DNSError('Could not resolve host', code=6)
+                with patch.object(stream, '_request_json', side_effect=[dns_error, uncertain]) as request, \
+                        patch.object(gui, '_build_signature_headers', return_value={}), \
+                        patch.object(routing, '_get_strategy_maps', return_value=[
+                            {'webcast-normal.tiktokv.com': 'webcast-stale.tiktokv.eu'}]) as dispatch:
+                    with self.assertRaises(type(uncertain)) as raised:
+                        stream.createStream('Fixture', '5', priority_region='de')
+                self.assertIs(raised.exception, uncertain)
+                self.assertEqual(request.call_count, 2)
+                self.assertEqual(dispatch.call_count, 2)
+
+    def test_resume_tries_dispatch_after_account_and_region_fail_dns(self):
+        stream = self.stream()
+        stream.s.cookies.update({'store-idc': 'us-eastred', 'store-country-code': 'de'})
+        fallback_host = 'webcast16-normal-c-alisg.tiktokv.com'
+        payload = {'status_code': 0, 'data': {'room': {
+            'id_str': '123', 'stream_id_str': '456',
+            'stream_url': {'rtmp_push_url': 'rtmp://example.test/live/fixture'},
+        }}}
+        dns_error = gui.curl_exceptions.DNSError('Could not resolve host', code=6)
+        with patch.object(stream, '_request_json', side_effect=[dns_error, dns_error, payload]) as request, \
+                patch.object(gui, '_build_signature_headers', return_value={}), \
+                patch.object(routing, '_get_strategy_maps', return_value=[
+                    {'webcast-normal.tiktokv.com': 'webcast-stale.tiktokv.eu',
+                     'webcast.tiktokv.com': fallback_host}]) as dispatch:
+            self.assertTrue(stream.getContinuableStreamInfo()['can_resume'])
+        self.assertEqual([call.args[1] for call in request.call_args_list], [
+            'https://webcast-stale.tiktokv.eu/webcast/room/continue/',
+            'https://webcast16-normal-no1a.tiktokv.eu/webcast/room/continue/',
+            f'https://{fallback_host}/webcast/room/continue/',
+        ])
+        self.assertEqual(dispatch.call_count, 3)
+        self.assertEqual(stream.getServerUrl(), f'https://{fallback_host}/')
+        self.assertEqual(stream.live_webcast_url, stream.getServerUrl())
 
     def test_malformed_discovery_preserves_cached_context(self):
         stream = self.stream()
