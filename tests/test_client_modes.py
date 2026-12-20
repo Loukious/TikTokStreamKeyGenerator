@@ -564,14 +564,18 @@ class ModeTests(unittest.TestCase):
 
     def test_proxy_uses_selected_signature_and_single_mobile_canvas(self):
         from Libs import ffmpeg_sei_proxy as proxy
-        outputs = {'signinfo': 'i', 'signvalue': 'v', 'signversion': '2.0', 'lid': '123'}
-        with patch.object(proxy, 'frame_sign', return_value=outputs) as sign:
-            mobile = proxy.LocalSeiSigner(uid='1', device_id='333', room_id='2', aid='1233',
+        outputs = {'frametype': '2', 'signinfo': 'i', 'signvalue': 'v', 'signversion': '2.0', 'lid': '123'}
+        ticks = [{'timestamp': 1700000000, 'timestamp_ms': 1700000000000, 'index': 1, 'signResult': outputs}]
+        with patch.object(proxy, 'frame_sign_ticks', return_value=ticks) as sign_ticks, \
+                patch.object(proxy, 'frame_sign', return_value=outputs) as sign:
+            mobile = proxy.create_sei_signer(uid='1', device_id='333', room_id='2', aid='1233',
                          width=1080, height=1920, implementation='mobile', device_profile={'install_id': '444'})
-            payload = json.loads(mobile.startup_signed_payload(now_ms=1700000000000)[4:])
+            mobile._fill(1700000000000)
+            payload = json.loads(mobile.keyframe_payload(0, True, now_ms=1700000000000)[4:])
             self.assertNotIn('ttls_live_scene', payload)
+            self.assertEqual(payload['source'], 'TTLiveSDK_Android')
             self.assertEqual(payload['signResult']['signversion'], '2.0')
-            self.assertEqual(sign.call_args.kwargs['implementation'], 'mobile')
+            self.assertEqual(sign_ticks.call_args.kwargs['device_profile'], {'install_id': '444'})
             pc = proxy.LocalSeiSigner(uid='1', device_id='111', room_id='2', aid='8311', width=1920, height=1080)
             payload = json.loads(pc.startup_signed_payload(now_ms=1700000000000)[4:])
             self.assertEqual(payload['ttls_live_scene'], 'live_studio')

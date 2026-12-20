@@ -559,7 +559,20 @@ def _frame_sign_from_api(payload: dict) -> dict:
     return result
 
 
-def frame_sign(input_json, *, implementation='pc', sdk_context=None, **kwargs) -> dict:
+def _mobile_request(input_json, implementation, sdk_context, mode) -> dict:
+    # The signer encrypts the payload string byte for byte, so the app's exact
+    # plaintext (key order included) is sent as a string, never re-serialized.
+    payload = input_json.decode('utf-8') if isinstance(input_json, bytes) else input_json
+    if not isinstance(payload, str):
+        payload = json.dumps(payload, separators=(',', ':'), ensure_ascii=False)
+    request = {'payload': payload, 'implementation': implementation, 'sdk_context': sdk_context or {}}
+    if mode is not None:
+        # Android passes frameSign's mode separately from the signed JSON.
+        request['mode'] = int(mode)
+    return request
+
+
+def frame_sign(input_json, *, implementation='pc', sdk_context=None, mode=None, **kwargs) -> dict:
     if implementation not in ('pc', 'mobile', 'ios'):
         raise ValueError('implementation must be pc, mobile or ios')
     if implementation in ('mobile', 'ios'):
@@ -567,11 +580,10 @@ def frame_sign(input_json, *, implementation='pc', sdk_context=None, **kwargs) -
         mobile_api_ready()
         if kwargs:
             raise ValueError('Hosted signing does not accept local entropy options')
-        payload = _json_payload(input_json)
-        data = _post_json('/framesign', {'payload': payload, 'implementation': implementation,
-                                       'sdk_context': sdk_context or {}}, timeout=20)
+        request = _mobile_request(input_json, implementation, sdk_context, mode)
+        data = _post_json('/framesign', request, timeout=20)
         try:
-            result = _normalize_sign_result(data, payload)
+            result = _normalize_sign_result(data, {'frametype': str(mode) if mode is not None else '2'})
         except ValueError as exc:
             raise HostedSignerError(str(exc)) from exc
         if str(result.get('signversion')) != '2.0':
@@ -632,6 +644,46 @@ def frame_sign_batch(
     except Exception as exc:
         _log(f"batch api failed; no local fallback in production mode: {exc}")
         raise
+
+
+def frame_sign_mobile_ticks(template, *, implementation, sdk_context=None, mode=None,
+                            start_timestamp_ms, step_ms, count, start_index) -> list[dict]:
+    """Pre-sign upcoming 30 s mobile timer ticks in one request.
+
+    Slot k signs the template with timestamp = start_timestamp_ms + k * step_ms
+    (iOS: its rounded Unix second) and index = start_index + k; keys already in
+    the template keep their position. Returns [{timestamp, timestamp_ms, index,
+    signResult}] and rejects a signer that ignores the tick fields.
+    """
+    if implementation not in ('mobile', 'ios'):
+        raise ValueError('Tick batches are only for mobile signing')
+    from Libs.signers import mobile_api_ready
+    mobile_api_ready()
+    request = _mobile_request(template, implementation, sdk_context, mode)
+    request.update({'start_timestamp_ms': int(start_timestamp_ms), 'step_ms': int(step_ms),
+                    'count': int(count), 'start_index': int(start_index)})
+    data = _post_json('/framesign/batch', request, timeout=FRAME_SIGN_BATCH_TIMEOUT_SECONDS,
+                      retries=FRAME_SIGN_BATCH_RETRIES)
+    raw = data.get('signatures') if isinstance(data, dict) else None
+    if not isinstance(raw, list) or not raw:
+        raise HostedSignerError('frameSign tick batch returned no signatures')
+    items = []
+    for k, item in enumerate(raw):
+        tick_ms = int(start_timestamp_ms) + k * int(step_ms)
+        try:
+            result = _normalize_sign_result(item, {'frametype': str(mode) if mode is not None else '2'})
+        except ValueError as exc:
+            raise HostedSignerError(str(exc)) from exc
+        # An older signer ignores the tick fields and would reuse one index and
+        # a seconds timestamp for every slot.
+        if (not isinstance(item, dict) or str(item.get('timestamp_ms')) != str(tick_ms)
+                or str(item.get('index')) != str(int(start_index) + k)
+                or result['signversion'] != '2.0'):
+            raise HostedSignerError('The frame-signing service does not support mobile tick batches. Update the signer.')
+        items.append({'timestamp': tick_ms // 1000, 'timestamp_ms': tick_ms,
+                      'index': int(start_index) + k, 'signResult': result})
+    _log(f"tick batch ok implementation={implementation} first_index={start_index} count={len(items)}")
+    return items
 
 
 class XFrameSign:

@@ -16,9 +16,9 @@ if str(APP_ROOT) not in sys.path:
 # Local-only testing note: in a source checkout, temporarily change this to
 # `from DevTools.XFrameSign import frame_sign`. Do not include that development
 # module in a production build.
-from Libs.signing_backend import frame_sign, is_development
+from Libs.signing_backend import frame_sign, frame_sign_ticks, is_development
 from Libs.client_profiles import signing_implementation
-from Libs.error_reporting import OperationError, write_proxy_error
+from Libs.error_reporting import HostedSignerError, OperationError, write_proxy_error
 
 
 def _read_u24_be(data):
@@ -104,9 +104,20 @@ def _sign_result_summary(value):
     )
 
 
+def create_sei_signer(*, implementation="pc", **options):
+    """Desktop LIVE Studio or mobile camera LIVE signer for the relay."""
+    if implementation == "pc":
+        return LocalSeiSigner(**options)
+    return MobileSeiSigner(**options)
+
+
 class LocalSeiSigner:
+    """LIVE Studio (desktop) SEI: one-second signatures from the shared batch cache."""
+
     def __init__(self, *, uid, device_id, room_id, aid, width, height, log=None, implementation="pc", device_profile=None):
-        self.implementation = signing_implementation(implementation, device_profile)
+        if implementation != "pc":
+            raise ValueError("LocalSeiSigner is for desktop; use create_sei_signer for mobile")
+        self.implementation = "pc"
         self.device_profile = device_profile or {}
         self.uid = str(uid or "")
         self.device_id = str(device_id or "")
@@ -116,9 +127,6 @@ class LocalSeiSigner:
         self.height = int(height)
         self.log = log
         self.index = -1
-        # The mobile SDK signs a separate request counter. It is unrelated to
-        # the outer SEI packet index and survives reconnects to this room.
-        self._next_signed_index = 1
         self._last_sign_result = None
         self._last_signed_ms = 0
         self._next_refresh_flv_ts = None
@@ -137,40 +145,21 @@ class LocalSeiSigner:
         )
         self.log.flush()
 
-    def _build_sign_input(self, now_ms, *, startup=False):
-        payload = {
+    def _build_sign_input(self, now_ms):
+        # LIVE Studio signs JSON.stringify({aid, uid, did, roomid, frametype,
+        # timestamp}); dict insertion order keeps that key order.
+        return {
             "aid": self.aid,
             "uid": self.uid,
             "did": self.device_id,
             "roomid": self.room_id,
-            "frametype": "1" if startup else "2",
+            "frametype": "2",
             "timestamp": str(now_ms // 1000),
         }
-        if self.implementation != 'pc':
-            with self._sign_lock:
-                if not startup:
-                    payload['index'] = str(self._next_signed_index)
-                    self._next_signed_index += 1
-                elif self.implementation == 'ios':
-                    payload['index'] = '0'
-            # Android's FrameSignHelper uses currentTimeMillis; iOS's
-            # signInfoWithType:index: formats Unix seconds with %.0f.
-            payload['timestamp'] = str(now_ms if self.implementation == 'mobile'
-                                       else round(now_ms / 1000))
-        return payload
 
     def startup_metadata(self, now_ms=None):
-        """Type-1 RTMP metadata, separate from the type-2 video SEI cache."""
-        if self.implementation == 'pc':
-            return None
-        if now_ms is None:
-            now_ms = int(time.time() * 1000)
-        result = frame_sign(self._build_sign_input(now_ms, startup=True),
-                            implementation=self.implementation, device_profile=self.device_profile)
-        if not isinstance(result, dict) or str(result.get('frametype')) != '1' or not result.get('signinfo') or not result.get('signvalue'):
-            raise OperationError('Mobile startup metadata signing failed', ValueError('Invalid type-1 result'))
-        self._log_sign_result('rtmp_startup_metadata', now_ms, result)
-        return json.dumps(result, separators=(',', ':'), ensure_ascii=False)
+        """LIVE Studio sends no signed RTMP metadata."""
+        return None
 
     def _log_cache(self, message):
         if self.log is not None:
@@ -333,6 +322,229 @@ class LocalSeiSigner:
                 self._next_refresh_flv_ts += interval_ms
             return True
         return False
+
+
+MOBILE_TICK_MS = 30000
+# Five minutes per request and a refill under one minute, like desktop's batch cache.
+MOBILE_TICKS_PER_REQUEST = 10
+MOBILE_REFILL_SECONDS = 60
+MOBILE_REFILL_RETRY_MS = 5000
+# Android signs every 30 s; allow two missed ticks before a signature is stale.
+MOBILE_SIGNATURE_MAX_AGE_SECONDS = 95
+MOBILE_MAX_CADENCE_GAP_MS = 10000
+
+
+def _json_str(value):
+    return json.dumps(str(value), ensure_ascii=False)
+
+
+def mobile_sign_plaintext(implementation, *, aid, uid, did, roomid, timestamp, index=None, frametype="2"):
+    """The app's exact frameSign plaintext.
+
+    Android FrameSignHelper fills a LinkedHashMap (aid, uid, did, roomid, then
+    timestamp in ms and, for periodic ticks, index) and passes the mode
+    separately. iOS signInfoWithType:index: fills an NSMutableDictionary with
+    all seven keys and writes it with NSJSONSerialization options 0, i.e. in
+    hash-table slot order: index, uid, did, roomid, aid, timestamp, frametype.
+    """
+    if implementation == "ios":
+        values = (0 if index is None else index, uid, did, roomid, aid, timestamp, frametype)
+        return ('{"index":%s,"uid":%s,"did":%s,"roomid":%s,"aid":%s,"timestamp":%s,"frametype":%s}'
+                % tuple(_json_str(v) for v in values))
+    text = ('{"aid":%s,"uid":%s,"did":%s,"roomid":%s,"timestamp":%s'
+            % tuple(_json_str(v) for v in (aid, uid, did, roomid, timestamp)))
+    if index is not None:
+        text += ',"index":' + _json_str(index)
+    return text + "}"
+
+
+def flv_video_keyframe(tag_data):
+    if not tag_data:
+        return False
+    byte0 = tag_data[0]
+    return ((byte0 >> 4) & (0x07 if byte0 & 0x80 else 0x0F)) == 1
+
+
+class MobileSeiSigner:
+    """Android/iOS camera LIVE: pre-signed 30 s timer ticks and keyframe SEI.
+
+    The app signs on a fixed 30 s timer whose first tick fires immediately; each
+    tick has its own timestamp and an index counting from 1. Ticks are signed
+    ten at a time and each one is published only once its time is reached.
+    """
+
+    def __init__(self, *, uid, device_id, room_id, aid, width, height, log=None, device_profile=None):
+        self.implementation = signing_implementation("mobile", device_profile)
+        self.device_profile = device_profile or {}
+        self.uid = str(uid or "")
+        self.device_id = str(device_id or "")
+        self.room_id = str(room_id or "")
+        self.aid = str(aid or "1233")
+        self.width = int(width)
+        self.height = int(height)
+        self.log = log
+        self._lock = threading.Lock()
+        self._ticks = {}
+        self._next_tick_ms = None
+        # The signed counter is unrelated to the SEI index and survives reconnects.
+        self._next_signed_index = 1
+        self._refreshing = False
+        self._retry_at_ms = 0
+        self._failure = None
+        self.index = -1
+        self._startup_done = False
+        self._last_stream_ms = None
+
+    def _write_log(self, message):
+        if self.log is not None:
+            self.log.write(message + "\n")
+            self.log.flush()
+
+    def _mode(self, frametype):
+        return int(frametype) if self.implementation == "mobile" else None
+
+    def _signed_timestamp(self, now_ms):
+        # Android uses currentTimeMillis; iOS formats Unix seconds with %.0f.
+        return now_ms if self.implementation == "mobile" else round(now_ms / 1000)
+
+    def _plaintext(self, timestamp, index=None, frametype="2"):
+        return mobile_sign_plaintext(self.implementation, aid=self.aid, uid=self.uid, did=self.device_id,
+                                     roomid=self.room_id, timestamp=timestamp, index=index, frametype=frametype)
+
+    def _template(self):
+        if self.implementation == "ios":
+            return self._plaintext(0, 0)
+        full = self._plaintext(0)
+        return full[:full.index(',"timestamp"')] + "}"
+
+    def startup_metadata(self, now_ms=None):
+        """Type-1 RTMP metadata; it never consumes a periodic index."""
+        if now_ms is None:
+            now_ms = int(time.time() * 1000)
+        payload = self._plaintext(self._signed_timestamp(now_ms),
+                                  0 if self.implementation == "ios" else None, frametype="1")
+        mode = self._mode("1")
+        result = frame_sign(payload, implementation="mobile", device_profile=self.device_profile,
+                            **({} if mode is None else {"mode": mode}))
+        if (not isinstance(result, dict) or str(result.get("frametype")) != "1"
+                or not result.get("signinfo") or not result.get("signvalue")):
+            raise OperationError("Mobile startup metadata signing failed", ValueError("Invalid type-1 result"))
+        self._write_log(f"[framesign] source=rtmp_startup_metadata ts_s={now_ms // 1000} {_sign_result_summary(result)}")
+        return json.dumps(result, separators=(",", ":"), ensure_ascii=False)
+
+    def _fill(self, now_ms):
+        """Sign the next window of ticks; indices are committed only on success."""
+        with self._lock:
+            if self._next_tick_ms is None:
+                self._next_tick_ms = now_ms
+            # Ticks missed during an outage keep their indices, as the app's timer would.
+            while self._next_tick_ms + MOBILE_TICK_MS <= now_ms:
+                self._next_tick_ms += MOBILE_TICK_MS
+                self._next_signed_index += 1
+            first_ms, first_index = self._next_tick_ms, self._next_signed_index
+        items = frame_sign_ticks(self._template(), device_profile=self.device_profile, mode=self._mode("2"),
+                                 start_timestamp_ms=first_ms, step_ms=MOBILE_TICK_MS,
+                                 count=MOBILE_TICKS_PER_REQUEST, start_index=first_index)
+        if not items or any(str(item["signResult"].get("frametype")) != "2" for item in items):
+            raise HostedSignerError("The signer returned invalid mobile tick signatures.")
+        with self._lock:
+            for item in items:
+                self._ticks[int(item["timestamp"])] = item["signResult"]
+            self._next_tick_ms = first_ms + len(items) * MOBILE_TICK_MS
+            self._next_signed_index = first_index + len(items)
+            oldest = now_ms // 1000 - 2 * MOBILE_SIGNATURE_MAX_AGE_SECONDS
+            self._ticks = {ts: r for ts, r in self._ticks.items() if ts >= oldest}
+            self._failure = None
+            last = max(self._ticks)
+        self._write_log(f"[framesign_cache] ticks ok first_index={first_index} count={len(items)} until={last}")
+
+    def start_initial_prefetch(self):
+        self._fill(int(time.time() * 1000))
+
+    def has_sign_result(self):
+        with self._lock:
+            return bool(self._ticks)
+
+    def _maybe_refill(self, now_ms):
+        with self._lock:
+            last = max(self._ticks) if self._ticks else 0
+            if self._refreshing or last > now_ms // 1000 + MOBILE_REFILL_SECONDS or now_ms < self._retry_at_ms:
+                return
+            self._refreshing = True
+
+        def refill():
+            try:
+                self._fill(int(time.time() * 1000))
+            except Exception as exc:
+                with self._lock:
+                    self._failure = exc
+                    self._retry_at_ms = int(time.time() * 1000) + MOBILE_REFILL_RETRY_MS
+                self._write_log(f"[framesign_cache] ticks failed error={type(exc).__name__}: {exc}")
+            finally:
+                with self._lock:
+                    self._refreshing = False
+
+        threading.Thread(target=refill, daemon=True).start()
+
+    def latest_signature(self, now_ms):
+        """Newest tick already due, if it is not stale."""
+        now_s = now_ms // 1000
+        with self._lock:
+            due = [ts for ts in self._ticks if ts <= now_s]
+            if not due:
+                return None
+            newest = max(due)
+            if now_s - newest > MOBILE_SIGNATURE_MAX_AGE_SECONDS:
+                return None
+            return self._ticks[newest]
+
+    def begin_session(self):
+        self._reset_stream()
+        self._maybe_refill(int(time.time() * 1000))
+
+    def _reset_stream(self):
+        self.index = -1
+        self._startup_done = False
+        self._last_stream_ms = None
+
+    def keyframe_payload(self, flv_timestamp, keyframe, now_ms=None):
+        """SEI for the first video packet and every keyframe, else None."""
+        if now_ms is None:
+            now_ms = int(time.time() * 1000)
+        if self._last_stream_ms is not None and (
+                flv_timestamp < self._last_stream_ms
+                or flv_timestamp - self._last_stream_ms > MOBILE_MAX_CADENCE_GAP_MS):
+            self._reset_stream()
+        self._last_stream_ms = flv_timestamp
+        if self._startup_done and not keyframe:
+            return None
+        self._maybe_refill(now_ms)
+        # The newest periodic result replaces the repeating keyframe SEI value as
+        # soon as it is produced, so every signed index is published in order.
+        sign_result = self.latest_signature(now_ms)
+        if sign_result is None:
+            with self._lock:
+                failure = self._failure
+            raise OperationError("No current frame signature is available; forwarding was halted",
+                                 failure or RuntimeError("frame-signature cache expired"))
+        first = not self._startup_done
+        self._startup_done = True
+        self.index += 1
+        signed = json.dumps(sign_result, separators=(",", ":"), ensure_ascii=False)
+        if self.implementation != "ios":
+            # Lyrax video_sei_sender_v2: jsoncpp (sorted keys), "ts" always a uint.
+            text = ('{"push_video_height":%d,"push_video_width":%d,"sei_index":%d,"signResult":%s,'
+                    '"source":"TTLiveSDK_Android","ts":%d}'
+                    % (self.height, self.width, self.index, signed, now_ms))
+        else:
+            # MusicallyCore builds the JSON by hand and appends ,"sei_index":%lld}; the
+            # first SEI has no ts.
+            text = ('{"push_video_height":%d,"push_video_width":%d,"signResult":%s,"source":"TTLiveSDK_IOS"'
+                    % (self.height, self.width, signed))
+            if not first:
+                text += ',"ts":%d' % now_ms
+            text += ',"sei_index":%d}' % self.index
+        return b"JSON" + text.encode("utf-8")
 
 
 class StudioSeiPacer:
@@ -520,7 +732,21 @@ def inject_stream(src, output_factory, signer, fps, log, *, on_video=None):
 
         out_data = tag_data
         media_video = tag_header[0] == 9 and video_tag_accepts_sei(tag_data)
-        if tag_header[0] == 9:
+        if tag_header[0] == 9 and isinstance(signer, MobileSeiSigner):
+            # Mobile: one SEI on the first video packet and on every keyframe.
+            video_tags += 1
+            timestamp = int.from_bytes(tag_header[7:8] + tag_header[4:7], "big")
+            payload = signer.keyframe_payload(timestamp, flv_video_keyframe(tag_data)) if media_video else None
+            if payload is not None:
+                hevc = bool(tag_data and (tag_data[0] & 0x80))
+                out_data, ok = inject_sei_into_tag(tag_data, [build_hevc_sei100(payload) if hevc else build_h264_sei100(payload)])
+                if ok:
+                    injected += 1
+                    signed += 1
+                    if injected <= 8 or injected % 60 == 0:
+                        log.write(f"[sei] injected total={injected} video_tag={video_tags} flv_ts={timestamp} kinds=mobile_keyframe\n")
+                        log.flush()
+        elif tag_header[0] == 9:
             video_tags += 1
             timestamp = int.from_bytes(tag_header[7:8] + tag_header[4:7], "big")
             due = pacer.due(timestamp) if media_video else []
@@ -734,7 +960,7 @@ def _run_proxy_with_log(args, log):
         if str(profile.get('device_id')) != args.device_id or str(profile.get('aid')) != args.aid:
             raise ValueError('Proxy identity differs from the saved Android profile')
         ClientImplementation('mobile', profile).validate()
-    signer = LocalSeiSigner(
+    signer = create_sei_signer(
         implementation=args.device_type,
         device_profile=profile,
         uid=args.uid,

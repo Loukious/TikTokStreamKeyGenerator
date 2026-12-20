@@ -97,6 +97,31 @@ def frame_sign(payload, *, implementation='pc', device_profile=None, **options):
                   sdk_context=(device_profile or {}).get('frame_sdk', {}), **options)
 
 
+def frame_sign_ticks(template, *, device_profile, mode=None, start_timestamp_ms, step_ms, count, start_index):
+    """Pre-sign upcoming mobile timer ticks; see Libs.XFrameSign.frame_sign_mobile_ticks."""
+    implementation = signing_implementation('mobile', device_profile)
+    device_profile = mobile_record_defaults(device_profile or {})
+    if not is_development():
+        from Libs.XFrameSign import frame_sign_mobile_ticks
+        return frame_sign_mobile_ticks(
+            template, implementation=implementation, sdk_context=device_profile.get('frame_sdk', {}),
+            mode=mode, start_timestamp_ms=start_timestamp_ms, step_ms=step_ms, count=count,
+            start_index=start_index)
+    import json
+    keys = json.loads(template)
+    items = []
+    for k in range(int(count)):
+        tick_ms = int(start_timestamp_ms) + k * int(step_ms)
+        signed = round(tick_ms / 1000) if implementation == 'ios' else tick_ms
+        plaintext = json.dumps({**keys, 'timestamp': str(signed), 'index': str(int(start_index) + k)},
+                               separators=(',', ':'), ensure_ascii=False)
+        options = {} if mode is None else {'mode': int(mode)}
+        items.append({'timestamp': tick_ms // 1000, 'timestamp_ms': tick_ms, 'index': int(start_index) + k,
+                      'signResult': frame_sign(plaintext, implementation='mobile',
+                                               device_profile=device_profile, **options)})
+    return items
+
+
 
 def prepare_mobile_registration(record, **options):
     """Compatibility import; registration preparation is always local Libs code."""

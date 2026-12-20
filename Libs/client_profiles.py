@@ -12,6 +12,12 @@ ANDROID_CRONET_VERSION = '093e42e6_2026-09-28'
 MOBILE_PLATFORMS = (('Android', 'android'), ('iPhone', 'iphone'), ('iPad', 'ipad'))
 IOS_APP_VERSION = '46.5.0'
 IOS_SDK_VERSION = 'v05.02.09-ov-iOS'
+ANDROID_FRAME_SDK = {
+    'sdk_version': 'v05.03.01-ov-android', 'rk_k': 0,
+    'metadata_field6': 270088, 'metadata_field7': 3,
+    'captured_rule_1008': True,
+}
+ANDROID_FIXTURE_FRAME_SDK = {**ANDROID_FRAME_SDK, 'metadata_field7': 4, 'captured_rule_1008': False}
 
 # The Webcast SDK uses a version series independent of the TikTok app.
 _ANDROID_WEBCAST_SDK_VERSIONS = {'47.9.3': '4700', '48.0.4': '4710'}
@@ -164,12 +170,14 @@ def mobile_record_defaults(record):
         # Old captured header state cannot be promoted into a new SDK session.
         result.pop('header_sdk')
     result.setdefault('request_params', {})
-    # Frame signing has a separately verified SDK/rule configuration.
-    result.setdefault('frame_sdk', {
-        'sdk_version': 'v05.03.01-ov-android', 'rk_k': 0,
-        'metadata_field6': 270088, 'metadata_field7': 4,
-        'captured_rule_1008': False,
-    })
+    # Frame signing has a separately verified SDK/rule configuration. The live
+    # app's registry holds the "*" rule 229 (version 1008) matching
+    # /live/ms/framesign, so collection succeeds (field 7 = 3) with one
+    # evidence record; field 7 = 4 without evidence is only the empty-registry
+    # fixture state. A saved copy of that former default was never a user
+    # choice and is upgraded too.
+    if result.get('frame_sdk') in (None, ANDROID_FIXTURE_FRAME_SDK):
+        result['frame_sdk'] = dict(ANDROID_FRAME_SDK)
     return result
 
 
