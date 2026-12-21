@@ -4,17 +4,55 @@ When the app starts, its SDK fetches a seed (/ms/get_seed) and a token
 (/sdi/get_token) from TikTok; every later signature carries them with the
 session's start time and request counter. The signing API prepares and opens
 these exchanges (sdk_exchange on /signatures); this module sends them from the
-user's PC and keeps the state for this run of the GUI, like one run of the app.
+user's PC and keeps the state in sdk_sessions.json next to config.json, so the
+next run starts from it, as the app does with its own storage.
 Between the seed and the token, the SDK's device report (/ri/report) returns
 the per-device value TikTok expects in Argus field 32.
 """
 import base64
+import json
+import os
 import threading
 import time
 
 _RETRY_SECONDS = 15 * 60
+_FILE = 'sdk_sessions.json'
 _lock = threading.Lock()
 _sessions: dict[str, dict] = {}
+_cache: dict | None = None
+
+
+def _path():
+    from Libs.app_paths import user_data_dir
+    return os.path.join(user_data_dir(), _FILE)
+
+
+def _load_cache():
+    """Per-device SDK state kept between runs, like the app's own storage."""
+    global _cache
+    if _cache is None:
+        try:
+            with open(_path(), encoding='utf-8') as file:
+                data = json.load(file)
+            _cache = {k: v for k, v in data.get('devices', {}).items() if isinstance(v, dict)}
+        except (OSError, ValueError, AttributeError):
+            _cache = {}
+    return _cache
+
+
+def _save(device_id, session):
+    """Persist one device's seed, token and report value (call with _lock held)."""
+    cache = _load_cache()
+    cache[device_id] = {'seed': session['seed'], 'seed_status': session['status'], 'token': session['token'],
+                        'report_value': session['report'], 'saved_at': int(time.time())}
+    try:
+        os.makedirs(os.path.dirname(_path()), exist_ok=True)
+        temporary = _path() + '.tmp'
+        with open(temporary, 'w', encoding='utf-8') as file:
+            json.dump({'schema': 1, 'devices': cache}, file, indent=1)
+        os.replace(temporary, _path())
+    except OSError:
+        pass   # Still used for this run.
 
 
 def _log(message):
@@ -26,8 +64,13 @@ def _log(message):
 
 
 def _session(device_id):
-    return _sessions.setdefault(device_id, {'started': 0, 'attempted': 0, 'index': 0, 'seed': '',
-                                            'status': None, 'token': '', 'report': '', 'ready': False})
+    if device_id not in _sessions:
+        # A new run starts from what the previous one kept, then refreshes it.
+        saved = _load_cache().get(device_id, {})
+        _sessions[device_id] = {'started': 0, 'attempted': 0, 'index': 0, 'seed': str(saved.get('seed') or ''),
+                                'status': saved.get('seed_status'), 'token': str(saved.get('token') or ''),
+                                'report': str(saved.get('report_value') or ''), 'ready': False}
+    return _sessions[device_id]
 
 
 def applies(record):
@@ -119,6 +162,7 @@ def ensure(record, user_agent, http_post=None):
         with _lock:
             session = _session(device_id)
             session['seed'], session['status'] = seed['seed'], seed.get('seed_status')
+            _save(device_id, session)
         # The app reports right after the seed, with its previous token, then refreshes the token
         # (47.9.3 capture: get_seed, /ri/report, get_token). The report earns Argus field 32.
         report = {}
@@ -128,13 +172,16 @@ def ensure(record, user_agent, http_post=None):
             _log(f"sdk device report unavailable: {exc}")
         if report.get('report_value'):
             with _lock:
-                _session(device_id)['report'] = report['report_value']
+                session = _session(device_id)
+                session['report'] = report['report_value']
+                _save(device_id, session)
         issued = _exchange(record, 'get_token', token, user_agent, post)
         with _lock:
             session = _session(device_id)
             if issued.get('token'):
                 session['token'] = issued['token']
             session['ready'] = True
+            _save(device_id, session)
         _log(f"sdk session ready seed_status={seed.get('seed_status')} token={'yes' if issued.get('token') else 'no'} "
              f"report={'yes' if report.get('report_value') else 'no'}")
     except Exception as exc:
@@ -142,5 +189,8 @@ def ensure(record, user_agent, http_post=None):
 
 
 def reset():
+    """Forget this run's sessions and reload the saved state on next use (tests)."""
+    global _cache
     with _lock:
         _sessions.clear()
+        _cache = None

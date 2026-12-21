@@ -37,6 +37,11 @@ class FakeSigner:
 
 class SdkSessionTests(unittest.TestCase):
     def setUp(self):
+        import tempfile
+        self.folder = tempfile.mkdtemp(prefix='sdk-sessions-test-')
+        path_patch = patch.object(sdk_session, '_path', lambda: os.path.join(self.folder, 'sdk_sessions.json'))
+        path_patch.start()
+        self.addCleanup(path_patch.stop)
         sdk_session.reset()
         self.addCleanup(sdk_session.reset)
         self.signer = FakeSigner()
@@ -78,6 +83,21 @@ class SdkSessionTests(unittest.TestCase):
         self.assertIsNone(sdk_session.next_state(RECORD['device_id']))
         sdk_session.ensure(RECORD, 'UA', self.post)
         self.assertEqual(self.sent, [])   # Within the retry interval nothing is resent.
+
+    def test_next_run_starts_from_the_saved_state(self):
+        sdk_session.ensure(RECORD, 'UA', self.post)
+        with open(os.path.join(self.folder, 'sdk_sessions.json'), encoding='utf-8') as file:
+            saved = __import__('json').load(file)['devices'][RECORD['device_id']]
+        self.assertEqual((saved['seed'], saved['seed_status'], saved['token'], saved['report_value']),
+                         ('fixture-seed', 8, 'fixture-token', 'cmVwb3J0'))
+        sdk_session.reset()   # A new run of the GUI.
+        state = sdk_session.next_state(RECORD['device_id'])
+        self.assertEqual((state['token'], state['report_value']), ('fixture-token', 'cmVwb3J0'))
+        self.signer.calls.clear()
+        sdk_session.ensure(RECORD, 'UA', self.post)
+        calls = {c['sdk_exchange']['exchange']: c['sdk_exchange'] for c in self.signer.calls if 'response_base64' not in c['sdk_exchange']}
+        self.assertEqual(calls['ri_report']['token'], 'fixture-token')   # Like the app: the previous token.
+        self.assertEqual(calls['get_token']['token'], 'fixture-token')
 
     def test_failed_report_keeps_seed_and_token(self):
         def no_report(url, headers, body):
