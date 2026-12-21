@@ -18,16 +18,22 @@ class MobileRegistrationNotIssued(ValueError):
 
 # Coherent model/OS/display combinations rather than independently randomized
 # hardware fields. Generated values are saved once with this installation.
+# Builds: each model's current release (December 2026), from Google's OTA metadata,
+# Samsung's November firmware (S911BXXSAGZK4) and OnePlus's OxygenOS 17 OTA.
 ANDROID_HARDWARE_PROFILES = (
-    {'model': 'Pixel 8', 'brand': 'google', 'manufacturer': 'Google',
-     'os_version': '14', 'os_api': '34', 'resolution': '2400x1080', 'dpi': '420'},
-    {'model': 'Pixel 7', 'brand': 'google', 'manufacturer': 'Google',
-     'os_version': '13', 'os_api': '33', 'resolution': '2400x1080', 'dpi': '420'},
-    {'model': 'SM-S911B', 'brand': 'samsung', 'manufacturer': 'samsung',
-     'os_version': '13', 'os_api': '33', 'resolution': '2340x1080', 'dpi': '420'},
-    {'model': 'CPH2583', 'brand': 'OnePlus', 'manufacturer': 'OnePlus',
-     'os_version': '14', 'os_api': '34', 'resolution': '3168x1440', 'dpi': '560'},
+    {'model': 'Pixel 8', 'brand': 'google', 'manufacturer': 'Google', 'os_version': '17', 'os_api': '37',
+     'build_id': 'CP4A.261205.008.B2', 'resolution': '2400x1080', 'dpi': '420'},
+    {'model': 'Pixel 7', 'brand': 'google', 'manufacturer': 'Google', 'os_version': '17', 'os_api': '37',
+     'build_id': 'CP4A.261205.008.B2', 'resolution': '2400x1080', 'dpi': '420'},
+    {'model': 'SM-S911B', 'brand': 'samsung', 'manufacturer': 'samsung', 'os_version': '17', 'os_api': '37',
+     'build_id': 'CP2A.260605.016', 'resolution': '2340x1080', 'dpi': '420'},
+    {'model': 'CPH2583', 'brand': 'OnePlus', 'manufacturer': 'OnePlus', 'os_version': '17', 'os_api': '37',
+     'build_id': 'CP2A.260605.016', 'resolution': '3168x1440', 'dpi': '560'},
 )
+# OS of the earlier presets (no build ID saved). Devices created from them take the
+# update on their next load, as the phone would; imported or edited OS values stay.
+_EARLIER_PRESET_OS = {'Pixel 8': ('14', '34'), 'Pixel 7': ('13', '33'), 'SM-S911B': ('13', '33'),
+                      'CPH2583': ('14', '34')}
 
 
 def generate_mobile_fingerprint():
@@ -65,6 +71,11 @@ def complete_mobile_device_profile(record=None):
     # Reuse a matching preset when completing an imported partial fingerprint.
     preset = next((dict(p) for p in ANDROID_HARDWARE_PROFILES
                    if p['model'] == fingerprint.get('model')), None)
+    earlier = _EARLIER_PRESET_OS.get(str(fingerprint.get('model')))
+    if (preset is not None and earlier and not fingerprint.get('build_id')
+            and (str(fingerprint.get('os_version')), str(fingerprint.get('os_api'))) == earlier):
+        for key in ('os_version', 'os_api', 'build_id'):
+            fingerprint.pop(key, None)
     generated = generate_mobile_device(fingerprint=fingerprint)
     if preset is not None:
         generated['fingerprint'].update({**preset, **fingerprint})
