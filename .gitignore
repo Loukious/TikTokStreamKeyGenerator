@@ -27,3 +27,4 @@ ttv*.json
 /_*.py
 /package.json
 .nuitka-cache/
+/client_versions.json

@@ -139,14 +139,17 @@ def build_mobile_registration(record, *, timestamp_ms=None, req_id=None,
             raise ValueError()
     except (ValueError, TypeError) as exc:
         raise ValueError('Android API level must be an integer between 1 and 100') from exc
-    version = str(record.get('app_version', '47.9.3'))
+    from Libs import client_versions
+    release = client_versions.android_release()
+    version = str(record.get('app_version', release['app_version']))
     # Register#doRegister overwrites header version_code with dotted version.
     if not re.fullmatch(r'[0-9]+(?:\.[0-9]+){2}', version):
         raise ValueError('Android app_version must have three numeric components')
     version_code = 0
     for component in version.split('.'):
         version_code = version_code * 100 + int(component)
-    install_version = int(record.get('version_code', '2024709030'))
+    install_version = int(record.get('version_code', release['manifest_version_code']))
+    git_hash, applog_version, applog_code = client_versions.applog_values(version)
     instant = int(time.time() * 1000) if timestamp_ms is None else timestamp_ms
     if isinstance(instant, bool) or not isinstance(instant, int) or instant < 0:
         raise ValueError('timestamp_ms must be a nonnegative integer')
@@ -159,8 +162,8 @@ def build_mobile_registration(record, *, timestamp_ms=None, req_id=None,
         'os': 'Android', 'os_version': str(fp['os_version']), 'os_api': os_api,
         'device_model': str(fp['model']), 'device_brand': str(fp['brand']),
         'openudid': str(ids.get('openudid') or android_id), 'clientudid': ids['clientudid'],
-        'cdid': ids['cdid'], 'git_hash': '43cd1bf', 'sdk_version_code': 205140690,
-        'sdk_target_version': 30, 'sdk_version': '2.5.14.6', 'sdk_flavor': 'i18nInner',
+        'cdid': ids['cdid'], 'git_hash': git_hash, 'sdk_version_code': applog_code,
+        'sdk_target_version': 30, 'sdk_version': applog_version, 'sdk_flavor': 'i18nInner',
         'guest_mode': 0, 'is_system_app': 0, 'req_id': request_id,
         'apk_first_install_time': record.get('apk_first_install_time', instant),
     }
@@ -212,8 +215,8 @@ def build_mobile_registration(record, *, timestamp_ms=None, req_id=None,
         headers['x-bd-content-encoding'] = 'gzip'
     if encoding in ('json-gzip', 'json'):
         headers['x-ss-req-ticket'] = str(instant)
-    if record.get('user_agent'):
-        headers['user-agent'] = str(record['user_agent'])
+    headers['user-agent'] = str(record.get('user_agent') or client_versions.cronet_user_agent(
+        install_version, fp['os_version'], fp['model'], fp.get('build_id')))
     return {'url': 'https://' + host + '/service/2/device_register/?' + urlencode(params),
             'headers': headers, 'payload': {'header': header, 'magic_tag': 'ss_app_log', '_gen_time': instant}}
 

@@ -161,6 +161,17 @@ def _fallback_khronos(timestamp=None) -> str:
     return str(int(time.time()))
 
 
+def _adopt_client_versions(data) -> None:
+    """Follow the app release the API signs for (see Libs.client_versions)."""
+    if isinstance(data, dict) and "client_versions" in data:
+        try:
+            from Libs.client_versions import record_published
+            if record_published(data["client_versions"]):
+                _log("client_versions updated from the signing API")
+        except Exception as exc:
+            _log(f"client_versions ignored: {exc}")
+
+
 def _post_signatures(payload: dict, *, timeout: int = 20) -> dict[str, str]:
     # Circuit breaker: while a recent 429 has the plan rate-limited, fail
     # fast instead of sending requests that are guaranteed to be rejected.
@@ -211,6 +222,7 @@ def _post_signatures(payload: dict, *, timeout: int = 20) -> dict[str, str]:
         )
     if isinstance(data, dict) and data.get("success") is False:
         raise HostedSignerError(str(data.get("error") or data))
+    _adopt_client_versions(data)
 
     try:
         headers = _normalize_headers(data)

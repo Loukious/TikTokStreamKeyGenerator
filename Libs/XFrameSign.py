@@ -228,6 +228,14 @@ def _post_json(path: str, payload: dict, *, timeout: int = 20, retries: int = 0)
             )
         if isinstance(data, dict) and data.get("success") is False:
             raise HostedSignerError(str(data.get("error") or data))
+        if isinstance(data, dict) and "client_versions" in data:
+            # Follow the app release the API signs for (see Libs.client_versions).
+            try:
+                from Libs.client_versions import record_published
+                if record_published(data["client_versions"]):
+                    _log("client_versions updated from the signing API")
+            except Exception as exc:
+                _log(f"client_versions ignored: {exc}")
         return data
 
 

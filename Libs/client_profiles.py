@@ -1,12 +1,8 @@
 """Saved PC/mobile identities and signing contexts for the GUI."""
 import copy
 import re
+from Libs import client_versions
 from Libs.region_context import country_code
-
-
-# Network stack versions from the TikTok 47.9.3 Android capture.
-ANDROID_TTNET_VERSION = '4.2.243.66-tiktok'
-ANDROID_CRONET_VERSION = '093e42e6_2026-09-28'
 
 
 MOBILE_PLATFORMS = (('Android', 'android'), ('iPhone', 'iphone'), ('iPad', 'ipad'))
@@ -20,7 +16,6 @@ ANDROID_FRAME_SDK = {
 ANDROID_FIXTURE_FRAME_SDK = {**ANDROID_FRAME_SDK, 'metadata_field7': 4, 'captured_rule_1008': False}
 
 # The Webcast SDK uses a version series independent of the TikTok app.
-_ANDROID_WEBCAST_SDK_VERSIONS = {'47.9.3': '4700', '48.0.4': '4710'}
 _IOS_WEBCAST_SDK_VERSIONS = {'46.5.0': '4560'}
 
 
@@ -32,7 +27,7 @@ def _mobile_webcast_sdk_version(record, platform):
         if value:
             return value
     if platform == 'android':
-        return _ANDROID_WEBCAST_SDK_VERSIONS.get(str(record['app_version']), '')
+        return client_versions.webcast_sdk_version(str(record['app_version']))
     return _IOS_WEBCAST_SDK_VERSIONS.get(str(record.get('app_version', IOS_APP_VERSION)), '')
 
 
@@ -153,20 +148,27 @@ def mobile_record_defaults(record):
         result['identifiers'] = {}
     result.setdefault('fingerprint', {})
     result.setdefault('aid', '1233')
-    # Upgrade the former defaults without replacing installation identifiers or
-    # custom metadata. This also handles already-saved mobile profiles.
-    for key, previous, current in (
-            ('app_version', '47.1.4', '47.9.3'),
-            ('version_code', '2024701040', '2024709030'),
-            ('ttnet_version', '4.2.243.64-tiktok', ANDROID_TTNET_VERSION),
-            ('cronet_version', 'eeeffe19_2026-08-31', ANDROID_CRONET_VERSION)):
-        if key not in result or str(result[key]) == previous:
-            result[key] = current
-    for key in ('manifest_version_code', 'update_version_code'):
-        if str(result.get(key)) == '2024701040':
-            result[key] = '2024709030'
+    # Profiles on a release the GUI or API published follow the API's current
+    # release, without replacing installation identifiers or custom metadata.
+    # Versions a user entered are left alone.
+    release = client_versions.android_release()
+    earlier = client_versions.earlier_android_releases()
+    published = {entry['app_version'] for entry in earlier}
+    if 'app_version' not in result or str(result['app_version']) in published:
+        result['app_version'] = release['app_version']
+        result['version_code'] = release['manifest_version_code']
+        for key in ('manifest_version_code', 'update_version_code'):
+            if key in result:
+                result[key] = release['manifest_version_code']
+    if str(result['app_version']) == release['app_version']:
+        for key in ('ttnet_version', 'cronet_version'):
+            if key not in result or str(result[key]) in {entry.get(key) for entry in earlier}:
+                result[key] = release[key]
+    if 'version_code' not in result:
+        result['version_code'] = release['manifest_version_code']
     header_sdk = result.get('header_sdk')
-    if isinstance(header_sdk, dict) and header_sdk.get('sdk_version') == 'v05.03.01-ov-android':
+    if (isinstance(header_sdk, dict) and str(result['app_version']) == release['app_version']
+            and header_sdk.get('sdk_version') in {entry.get('header_sdk_version') for entry in earlier}):
         # Old captured header state cannot be promoted into a new SDK session.
         result.pop('header_sdk')
     result.setdefault('request_params', {})
@@ -231,8 +233,8 @@ class ClientImplementation:
             'aid': self.aid, 'app_name': 'musical_ly',
             'device_platform': 'android', 'channel': 'googleplay',
             **mobile_version_params(self.record),
-            'ttnet_version': self.record.get('ttnet_version', ANDROID_TTNET_VERSION),
-            'cronet_version': self.record.get('cronet_version', ANDROID_CRONET_VERSION),
+            'ttnet_version': self.record.get('ttnet_version', client_versions.android_release()['ttnet_version']),
+            'cronet_version': self.record.get('cronet_version', client_versions.android_release()['cronet_version']),
             'language': 'en', 'app_language': 'en', 'webcast_language': 'en',
         }
         for source, dest in (('model', 'device_type'), ('brand', 'device_brand'),
@@ -263,6 +265,13 @@ class ClientImplementation:
                       device_platform='android', **mobile_version_params(self.record))
         return params
 
+    def _android_user_agent(self):
+        fp = self.record.get('fingerprint', {})
+        build = self.record.get('manifest_version_code') or self.record.get('version_code') \
+            or client_versions.android_release()['manifest_version_code']
+        return client_versions.cronet_user_agent(build, fp.get('os_version', '14'), fp.get('model', 'Pixel 8'),
+                                                 fp.get('build_id'))
+
     def mobile_headers(self):
         platform = mobile_platform(self.record)
         if platform != 'android':
@@ -271,7 +280,7 @@ class ClientImplementation:
                     'content-type': 'application/x-www-form-urlencoded; charset=UTF-8',
                     'sdk_aid': self.aid, 'X-SS-DP': self.aid}
         return {
-            'user-agent': self.record.get('user_agent') or f'TikTok/{self.record["app_version"]} (Android)',
+            'user-agent': self.record.get('user_agent') or self._android_user_agent(),
             'accept': 'application/json', 'accept-language': 'en-US',
             'content-type': 'application/x-www-form-urlencoded; charset=UTF-8',
             'sdk_aid': self.aid, 'X-SS-DP': self.aid,
