@@ -55,17 +55,17 @@ class SdkSessionTests(unittest.TestCase):
         sdk_session.ensure(RECORD, 'UA', self.post)
         sdk_session.ensure(RECORD, 'UA', self.post)
         self.assertEqual([c['sdk_exchange']['exchange'] for c in self.signer.calls],
-                         ['get_seed', 'get_seed', 'get_token', 'get_token', 'ri_report', 'ri_report'])
+                         ['get_seed', 'get_seed', 'ri_report', 'ri_report', 'get_token', 'get_token'])
         self.assertEqual(len(self.sent), 3)
-        report = self.signer.calls[4]['sdk_exchange']
-        self.assertEqual(report['token'], 'fixture-token')
+        report = self.signer.calls[2]['sdk_exchange']
+        self.assertEqual(report['token'], '')   # No earlier token in a first session.
         self.assertEqual(set(report['session']), {'session_start', 'request_index'})
         self.assertEqual(self.sent[0][2], b'\x01\x02')
         first = self.signer.calls[0]
         self.assertEqual(first['headers'], {'user-agent': 'UA'})
         self.assertNotIn('registration', first['sdk_exchange']['device'])
         self.assertEqual(first['sdk_exchange']['device']['install_id'], RECORD['install_id'])
-        self.assertEqual(self.signer.calls[2]['sdk_exchange']['token'], '')
+        self.assertEqual(self.signer.calls[4]['sdk_exchange']['token'], '')
         state = sdk_session.next_state(RECORD['device_id'])
         self.assertEqual((state['seed'], state['seed_status'], state['token'], state['report_value']),
                          ('fixture-seed', 8, 'fixture-token', 'cmVwb3J0'))

@@ -5,8 +5,8 @@ When the app starts, its SDK fetches a seed (/ms/get_seed) and a token
 session's start time and request counter. The signing API prepares and opens
 these exchanges (sdk_exchange on /signatures); this module sends them from the
 user's PC and keeps the state for this run of the GUI, like one run of the app.
-After the token, the SDK's device report (/ri/report) returns the per-device
-value TikTok expects in Argus field 32.
+Between the seed and the token, the SDK's device report (/ri/report) returns
+the per-device value TikTok expects in Argus field 32.
 """
 import base64
 import threading
@@ -119,14 +119,8 @@ def ensure(record, user_agent, http_post=None):
         with _lock:
             session = _session(device_id)
             session['seed'], session['status'] = seed['seed'], seed.get('seed_status')
-        issued = _exchange(record, 'get_token', token, user_agent, post)
-        with _lock:
-            session = _session(device_id)
-            if issued.get('token'):
-                session['token'] = issued['token']
-            session['ready'] = True
-            token = session['token']
-        # The device report earns the per-device value TikTok expects in Argus field 32.
+        # The app reports right after the seed, with its previous token, then refreshes the token
+        # (47.9.3 capture: get_seed, /ri/report, get_token). The report earns Argus field 32.
         report = {}
         try:
             report = _exchange(record, 'ri_report', token, user_agent, post)
@@ -135,7 +129,13 @@ def ensure(record, user_agent, http_post=None):
         if report.get('report_value'):
             with _lock:
                 _session(device_id)['report'] = report['report_value']
-        _log(f"sdk session ready seed_status={seed.get('seed_status')} token={'yes' if token else 'no'} "
+        issued = _exchange(record, 'get_token', token, user_agent, post)
+        with _lock:
+            session = _session(device_id)
+            if issued.get('token'):
+                session['token'] = issued['token']
+            session['ready'] = True
+        _log(f"sdk session ready seed_status={seed.get('seed_status')} token={'yes' if issued.get('token') else 'no'} "
              f"report={'yes' if report.get('report_value') else 'no'}")
     except Exception as exc:
         _log(f"sdk session unavailable: {exc}")
