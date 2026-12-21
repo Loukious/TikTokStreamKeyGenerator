@@ -76,6 +76,14 @@ def signature_headers(timestamp, aid='8311', *, implementation='pc', device_prof
     from Libs.signers import signature_headers as hosted
     if implementation == 'pc':
         return hosted(timestamp, aid, **kwargs)
+    if implementation == 'mobile' and device_profile is not None:
+        from Libs import sdk_session
+        if sdk_session.applies(device_profile):
+            user_agent = next((v for k, v in (headers or {}).items() if str(k).lower() == 'user-agent'), '')
+            sdk_session.ensure(device_profile, user_agent)
+            state = sdk_session.next_state(device_profile['device_id'])
+            if state is not None:
+                sdk_context = {**(sdk_context or {}), 'sdk_state': state}
     return hosted(timestamp, aid, implementation=implementation, url=url,
                   request_headers=headers, body_base64=base64.b64encode(body).decode() if body is not None else None,
                   install_id=install_id, sdk_context=sdk_context, **kwargs)

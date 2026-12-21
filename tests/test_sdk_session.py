@@ -1,0 +1,95 @@
+"""Hosted Android signing runs TikTok 48.2.4's SDK session (get_seed/get_token) once per device."""
+import base64
+import os
+import unittest
+from unittest.mock import patch
+
+from Libs import sdk_session
+from Libs import signing_backend as backend
+
+RECORD = {
+    'aid': '1233', 'device_id': '7123456789012345678', 'install_id': '7234567890123456789',
+    'app_version': '48.2.4', 'identifiers': {'android_id': '0123456789abcdef', 'clientudid': 'c'},
+    'fingerprint': {'model': 'Pixel 8', 'brand': 'google', 'os_version': '14', 'os_api': '34'},
+    'registration': {'device_token': 'private'}, 'header_sdk': {},
+}
+
+
+class FakeSigner:
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, payload, **_):
+        self.calls.append(payload)
+        exchange = payload['sdk_exchange']
+        if 'response_base64' in exchange:
+            assert base64.b64decode(exchange['response_base64']) == b'mssdk-' + exchange['exchange'].encode()
+            if exchange['exchange'] == 'get_seed':
+                return {'success': True, 'seed': 'fixture-seed', 'seed_status': 8}
+            return {'success': True, 'token': 'fixture-token', 'token_code': 202}
+        path = '/ms/get_seed' if exchange['exchange'] == 'get_seed' else '/sdi/get_token'
+        return {'success': True, 'url': 'https://mssdk-va.tiktokv.com' + path + '?aid=1233',
+                'headers': {'content-type': 'application/octet-stream', 'x-argus': 'a'},
+                'body_base64': base64.b64encode(b'\x01\x02').decode()}
+
+
+class SdkSessionTests(unittest.TestCase):
+    def setUp(self):
+        sdk_session.reset()
+        self.addCleanup(sdk_session.reset)
+        self.signer = FakeSigner()
+        self.sent = []
+        patcher = patch('Libs.signers.post_sdk_exchange', self.signer)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def post(self, url, headers, body):
+        self.sent.append((url, headers, body))
+        return 200, b'mssdk-' + (b'get_seed' if '/ms/get_seed' in url else b'get_token')
+
+    def test_session_runs_once_and_feeds_later_signatures(self):
+        self.assertIsNone(sdk_session.next_state(RECORD['device_id']))
+        sdk_session.ensure(RECORD, 'UA', self.post)
+        sdk_session.ensure(RECORD, 'UA', self.post)
+        self.assertEqual([c['sdk_exchange']['exchange'] for c in self.signer.calls],
+                         ['get_seed', 'get_seed', 'get_token', 'get_token'])
+        self.assertEqual(len(self.sent), 2)
+        self.assertEqual(self.sent[0][2], b'\x01\x02')
+        first = self.signer.calls[0]
+        self.assertEqual(first['headers'], {'user-agent': 'UA'})
+        self.assertNotIn('registration', first['sdk_exchange']['device'])
+        self.assertEqual(first['sdk_exchange']['device']['install_id'], RECORD['install_id'])
+        self.assertEqual(self.signer.calls[2]['sdk_exchange']['token'], '')
+        state = sdk_session.next_state(RECORD['device_id'])
+        self.assertEqual((state['seed'], state['seed_status'], state['token']), ('fixture-seed', 8, 'fixture-token'))
+        self.assertGreater(state['request_index'], 2)
+
+    def test_failed_session_is_retried_later_and_signing_continues(self):
+        def failing(url, headers, body):
+            return 503, b''
+        sdk_session.ensure(RECORD, 'UA', failing)
+        self.assertIsNone(sdk_session.next_state(RECORD['device_id']))
+        sdk_session.ensure(RECORD, 'UA', self.post)
+        self.assertEqual(self.sent, [])   # Within the retry interval nothing is resent.
+
+    def test_hosted_mobile_signing_adds_state(self):
+        sdk_session.ensure(RECORD, 'UA', self.post)
+        with patch.dict(os.environ, {'TIKTOK_SIGNER_MODE': 'api'}), \
+                patch('Libs.signers.signature_headers', return_value={'x-argus': 'x'}) as hosted, \
+                patch.object(sdk_session, 'ensure') as ensure:
+            backend.signature_headers(1797812000, '1233', implementation='mobile', device_profile=RECORD,
+                                      url='https://api16-normal-useast5.tiktokv.com/a?aid=1233',
+                                      headers={'User-Agent': 'UA2'}, body=None,
+                                      device_id=RECORD['device_id'], install_id=RECORD['install_id'])
+        ensure.assert_called_once_with(RECORD, 'UA2')
+        state = hosted.call_args.kwargs['sdk_context']['sdk_state']
+        self.assertEqual(state['token'], 'fixture-token')
+
+    def test_ios_and_unregistered_profiles_are_left_alone(self):
+        sdk_session.ensure({**RECORD, 'install_id': ''}, 'UA', self.post)
+        sdk_session.ensure({**RECORD, 'mobile_platform': 'iphone'}, 'UA', self.post)
+        self.assertEqual(self.signer.calls, [])
+
+
+if __name__ == '__main__':
+    unittest.main()

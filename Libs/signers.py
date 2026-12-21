@@ -172,7 +172,8 @@ def _adopt_client_versions(data) -> None:
             _log(f"client_versions ignored: {exc}")
 
 
-def _post_signatures(payload: dict, *, timeout: int = 20) -> dict[str, str]:
+def _post_signer_json(payload: dict, *, timeout: int = 20) -> tuple[dict, int, int]:
+    """POST to /signatures and return the checked JSON response, HTTP status and elapsed ms."""
     # Circuit breaker: while a recent 429 has the plan rate-limited, fail
     # fast instead of sending requests that are guaranteed to be rejected.
     if _rate_limit_wait_seconds is not None:
@@ -223,14 +224,27 @@ def _post_signatures(payload: dict, *, timeout: int = 20) -> dict[str, str]:
     if isinstance(data, dict) and data.get("success") is False:
         raise HostedSignerError(str(data.get("error") or data))
     _adopt_client_versions(data)
+    return data, response.status_code, elapsed_ms
 
+
+def post_sdk_exchange(payload: dict, *, timeout: int = 20) -> dict:
+    """/signatures with sdk_exchange: a signed mssdk request, or TikTok's parsed response."""
+    data, _, elapsed_ms = _post_signer_json(payload, timeout=timeout)
+    if not isinstance(data, dict):
+        raise HostedSignerError("RapidAPI signer returned an invalid SDK exchange response")
+    _log(f"path=/signatures sdk_exchange={payload.get('sdk_exchange', {}).get('exchange')} elapsed_ms={elapsed_ms}")
+    return data
+
+
+def _post_signatures(payload: dict, *, timeout: int = 20) -> dict[str, str]:
+    data, status_code, elapsed_ms = _post_signer_json(payload, timeout=timeout)
     try:
         headers = _normalize_headers(data)
     except ValueError as exc:
         raise HostedSignerError(str(exc)) from exc
     _log(
         "path=/signatures "
-        f"status={response.status_code} elapsed_ms={elapsed_ms} "
+        f"status={status_code} elapsed_ms={elapsed_ms} "
         f"khronos={headers['x-khronos']} "
         f"ladon_len={len(headers['x-ladon'])} argus_len={len(headers['x-argus'])} "
         f"params_type={type(payload.get('params')).__name__} "
