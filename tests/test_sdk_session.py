@@ -26,8 +26,10 @@ class FakeSigner:
             assert base64.b64decode(exchange['response_base64']) == b'mssdk-' + exchange['exchange'].encode()
             if exchange['exchange'] == 'get_seed':
                 return {'success': True, 'seed': 'fixture-seed', 'seed_status': 8}
+            if exchange['exchange'] == 'ri_report':
+                return {'success': True, 'report_code': 180, 'report_value': 'cmVwb3J0'}
             return {'success': True, 'token': 'fixture-token', 'token_code': 202}
-        path = '/ms/get_seed' if exchange['exchange'] == 'get_seed' else '/sdi/get_token'
+        path = {'get_seed': '/ms/get_seed', 'get_token': '/sdi/get_token', 'ri_report': '/ri/report'}[exchange['exchange']]
         return {'success': True, 'url': 'https://mssdk-va.tiktokv.com' + path + '?aid=1233',
                 'headers': {'content-type': 'application/octet-stream', 'x-argus': 'a'},
                 'body_base64': base64.b64encode(b'\x01\x02').decode()}
@@ -45,15 +47,19 @@ class SdkSessionTests(unittest.TestCase):
 
     def post(self, url, headers, body):
         self.sent.append((url, headers, body))
-        return 200, b'mssdk-' + (b'get_seed' if '/ms/get_seed' in url else b'get_token')
+        name = 'get_seed' if '/ms/get_seed' in url else 'ri_report' if '/ri/report' in url else 'get_token'
+        return 200, b'mssdk-' + name.encode()
 
     def test_session_runs_once_and_feeds_later_signatures(self):
         self.assertIsNone(sdk_session.next_state(RECORD['device_id']))
         sdk_session.ensure(RECORD, 'UA', self.post)
         sdk_session.ensure(RECORD, 'UA', self.post)
         self.assertEqual([c['sdk_exchange']['exchange'] for c in self.signer.calls],
-                         ['get_seed', 'get_seed', 'get_token', 'get_token'])
-        self.assertEqual(len(self.sent), 2)
+                         ['get_seed', 'get_seed', 'get_token', 'get_token', 'ri_report', 'ri_report'])
+        self.assertEqual(len(self.sent), 3)
+        report = self.signer.calls[4]['sdk_exchange']
+        self.assertEqual(report['token'], 'fixture-token')
+        self.assertEqual(set(report['session']), {'session_start', 'request_index'})
         self.assertEqual(self.sent[0][2], b'\x01\x02')
         first = self.signer.calls[0]
         self.assertEqual(first['headers'], {'user-agent': 'UA'})
@@ -61,7 +67,8 @@ class SdkSessionTests(unittest.TestCase):
         self.assertEqual(first['sdk_exchange']['device']['install_id'], RECORD['install_id'])
         self.assertEqual(self.signer.calls[2]['sdk_exchange']['token'], '')
         state = sdk_session.next_state(RECORD['device_id'])
-        self.assertEqual((state['seed'], state['seed_status'], state['token']), ('fixture-seed', 8, 'fixture-token'))
+        self.assertEqual((state['seed'], state['seed_status'], state['token'], state['report_value']),
+                         ('fixture-seed', 8, 'fixture-token', 'cmVwb3J0'))
         self.assertGreater(state['request_index'], 2)
 
     def test_failed_session_is_retried_later_and_signing_continues(self):
@@ -71,6 +78,14 @@ class SdkSessionTests(unittest.TestCase):
         self.assertIsNone(sdk_session.next_state(RECORD['device_id']))
         sdk_session.ensure(RECORD, 'UA', self.post)
         self.assertEqual(self.sent, [])   # Within the retry interval nothing is resent.
+
+    def test_failed_report_keeps_seed_and_token(self):
+        def no_report(url, headers, body):
+            return (503, b'') if '/ri/report' in url else self.post(url, headers, body)
+        sdk_session.ensure(RECORD, 'UA', no_report)
+        state = sdk_session.next_state(RECORD['device_id'])
+        self.assertEqual((state['seed'], state['token']), ('fixture-seed', 'fixture-token'))
+        self.assertNotIn('report_value', state)
 
     def test_hosted_mobile_signing_adds_state(self):
         sdk_session.ensure(RECORD, 'UA', self.post)

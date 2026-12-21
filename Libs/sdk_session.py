@@ -5,6 +5,8 @@ When the app starts, its SDK fetches a seed (/ms/get_seed) and a token
 session's start time and request counter. The signing API prepares and opens
 these exchanges (sdk_exchange on /signatures); this module sends them from the
 user's PC and keeps the state for this run of the GUI, like one run of the app.
+After the token, the SDK's device report (/ri/report) returns the per-device
+value TikTok expects in Argus field 32.
 """
 import base64
 import threading
@@ -25,7 +27,7 @@ def _log(message):
 
 def _session(device_id):
     return _sessions.setdefault(device_id, {'started': 0, 'attempted': 0, 'index': 0, 'seed': '',
-                                            'status': None, 'token': '', 'ready': False})
+                                            'status': None, 'token': '', 'report': '', 'ready': False})
 
 
 def applies(record):
@@ -52,6 +54,8 @@ def next_state(device_id, *, require_session=True):
             state.update(seed=session['seed'], seed_status=session['status'])
         if session['token']:
             state['token'] = session['token']
+        if session['report']:
+            state['report_value'] = session['report']
         return state
 
 
@@ -70,8 +74,11 @@ def _exchange(record, exchange, token, user_agent, http_post):
     context = dict(record.get('header_sdk') or {})
     context['sdk_state'] = next_state(record['device_id'], require_session=False)
     request = {'exchange': exchange, 'device': _device(record)}
-    if exchange == 'get_token':
+    if exchange in ('get_token', 'ri_report'):
         request['token'] = token
+    if exchange == 'ri_report':
+        state = context['sdk_state']
+        request['session'] = {'session_start': state['session_start'], 'request_index': state['request_index']}
     base = {'implementation': 'mobile', 'timestamp': int(time.time()), 'aid': '1233',
             'device_id': str(record['device_id']), 'install_id': str(record['install_id']),
             'headers': {'user-agent': user_agent}, 'sdk_context': context}
@@ -118,7 +125,18 @@ def ensure(record, user_agent, http_post=None):
             if issued.get('token'):
                 session['token'] = issued['token']
             session['ready'] = True
-        _log(f"sdk session ready seed_status={seed.get('seed_status')} token={'yes' if issued.get('token') else 'no'}")
+            token = session['token']
+        # The device report earns the per-device value TikTok expects in Argus field 32.
+        report = {}
+        try:
+            report = _exchange(record, 'ri_report', token, user_agent, post)
+        except Exception as exc:
+            _log(f"sdk device report unavailable: {exc}")
+        if report.get('report_value'):
+            with _lock:
+                _session(device_id)['report'] = report['report_value']
+        _log(f"sdk session ready seed_status={seed.get('seed_status')} token={'yes' if token else 'no'} "
+             f"report={'yes' if report.get('report_value') else 'no'}")
     except Exception as exc:
         _log(f"sdk session unavailable: {exc}")
 
