@@ -30,9 +30,12 @@ class FakeSigner:
                 return {'success': True, 'report_code': 180, 'report_value': 'cmVwb3J0'}
             return {'success': True, 'token': 'fixture-token', 'token_code': 202}
         path = {'get_seed': '/ms/get_seed', 'get_token': '/sdi/get_token', 'ri_report': '/ri/report'}[exchange['exchange']]
+        # Like the API: the saved state comes back moved on.
+        state = dict(exchange.get('device_state') or {'battery_level': 50, 'reported_root_state': {'bootloader': 'unlocked'}})
+        state['uses'] = state.get('uses', 0) + 1
         return {'success': True, 'url': 'https://mssdk-va.tiktokv.com' + path + '?aid=1233',
                 'headers': {'content-type': 'application/octet-stream', 'x-argus': 'a'},
-                'body_base64': base64.b64encode(b'\x01\x02').decode()}
+                'body_base64': base64.b64encode(b'\x01\x02').decode(), 'device_state': state}
 
 
 class SdkSessionTests(unittest.TestCase):
@@ -98,6 +101,25 @@ class SdkSessionTests(unittest.TestCase):
         calls = {c['sdk_exchange']['exchange']: c['sdk_exchange'] for c in self.signer.calls if 'response_base64' not in c['sdk_exchange']}
         self.assertEqual(calls['ri_report']['token'], 'fixture-token')   # Like the app: the previous token.
         self.assertEqual(calls['get_token']['token'], 'fixture-token')
+
+    def test_device_state_is_kept_with_the_device(self):
+        import json
+        sdk_session.ensure(RECORD, 'UA', self.post)
+        prepared = [c['sdk_exchange'] for c in self.signer.calls if 'response_base64' not in c['sdk_exchange']]
+        self.assertNotIn('device_state', prepared[0])   # A new device: the API starts it.
+        self.assertEqual([p['device_state']['uses'] for p in prepared[1:]], [1, 2])
+        path = os.path.join(self.folder, 'sdk_sessions.json')
+        with open(path, encoding='utf-8') as file:
+            saved = json.load(file)
+        self.assertEqual(saved['devices'][RECORD['device_id']]['device_state']['uses'], 3)
+        # Edited by hand while the GUI was closed: the next run sends the edit.
+        saved['devices'][RECORD['device_id']]['device_state']['battery_level'] = 77
+        with open(path, 'w', encoding='utf-8') as file:
+            json.dump(saved, file)
+        sdk_session.reset()
+        self.signer.calls.clear()
+        sdk_session.ensure(RECORD, 'UA', self.post)
+        self.assertEqual(self.signer.calls[0]['sdk_exchange']['device_state']['battery_level'], 77)
 
     def test_failed_report_keeps_seed_and_token(self):
         def no_report(url, headers, body):

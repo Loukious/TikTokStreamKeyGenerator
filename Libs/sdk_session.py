@@ -8,6 +8,12 @@ user's PC and keeps the state in sdk_sessions.json next to config.json, so the
 next run starts from it, as the app does with its own storage.
 Between the seed and the token, the SDK's device report (/ri/report) returns
 the per-device value TikTok expects in Argus field 32.
+
+Each device's entry also keeps "device_state": the memory, storage, battery,
+boot time, home network and install values the SDK reports. The API returns it
+with every exchange and this module saves it, so the device keeps its values;
+edit it by hand while the GUI is closed (the API rejects impossible values).
+Its "reported_root_state" only shows what the report says and is ignored if edited.
 """
 import base64
 import json
@@ -43,8 +49,11 @@ def _load_cache():
 def _save(device_id, session):
     """Persist one device's seed, token and report value (call with _lock held)."""
     cache = _load_cache()
-    cache[device_id] = {'seed': session['seed'], 'seed_status': session['status'], 'token': session['token'],
-                        'report_value': session['report'], 'saved_at': int(time.time())}
+    entry = {'seed': session['seed'], 'seed_status': session['status'], 'token': session['token'],
+             'report_value': session['report'], 'saved_at': int(time.time())}
+    if session.get('device_state'):
+        entry['device_state'] = session['device_state']
+    cache[device_id] = entry
     try:
         os.makedirs(os.path.dirname(_path()), exist_ok=True)
         temporary = _path() + '.tmp'
@@ -69,7 +78,9 @@ def _session(device_id):
         saved = _load_cache().get(device_id, {})
         _sessions[device_id] = {'started': 0, 'attempted': 0, 'index': 0, 'seed': str(saved.get('seed') or ''),
                                 'status': saved.get('seed_status'), 'token': str(saved.get('token') or ''),
-                                'report': str(saved.get('report_value') or ''), 'ready': False}
+                                'report': str(saved.get('report_value') or ''), 'ready': False,
+                                'device_state': saved['device_state'] if isinstance(saved.get('device_state'), dict)
+                                else None}
     return _sessions[device_id]
 
 
@@ -117,6 +128,11 @@ def _exchange(record, exchange, token, user_agent, http_post):
     context = dict(record.get('header_sdk') or {})
     context['sdk_state'] = next_state(record['device_id'], require_session=False)
     request = {'exchange': exchange, 'device': _device(record)}
+    device_id = str(record['device_id'])
+    with _lock:
+        saved_state = _session(device_id)['device_state']
+    if saved_state:
+        request['device_state'] = saved_state
     if exchange in ('get_token', 'ri_report'):
         request['token'] = token
     if exchange == 'ri_report':
@@ -126,6 +142,12 @@ def _exchange(record, exchange, token, user_agent, http_post):
             'device_id': str(record['device_id']), 'install_id': str(record['install_id']),
             'headers': {'user-agent': user_agent}, 'sdk_context': context}
     prepared = post_sdk_exchange({**base, 'sdk_exchange': request})
+    if isinstance(prepared.get('device_state'), dict):
+        # The values this exchange reports; the device keeps them from now on.
+        with _lock:
+            session = _session(device_id)
+            session['device_state'] = prepared['device_state']
+            _save(device_id, session)
     body = base64.b64decode(prepared['body_base64'])
     status, content = http_post(prepared['url'], prepared['headers'], body)
     if status != 200 or not content:
