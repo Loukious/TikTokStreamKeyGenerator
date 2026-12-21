@@ -36,18 +36,32 @@ _EARLIER_PRESET_OS = {'Pixel 8': ('14', '34'), 'Pixel 7': ('13', '33'), 'SM-S911
                       'CPH2583': ('14', '34')}
 
 
-def generate_mobile_fingerprint():
+def _system_zone(region=''):
+    """This PC's timezone, and the chosen region (else the PC's locale country), as the plugin does."""
+    offset, name, country = 0, '', ''
+    try:
+        from PySide6.QtCore import QDateTime, QLocale, QTimeZone
+        offset = QDateTime.currentDateTime().offsetFromUtc()
+        name = bytes(QTimeZone.systemTimeZoneId()).decode(errors='ignore')
+        country = QLocale.system().name().partition('_')[2]
+    except Exception:
+        offset = time.localtime().tm_gmtoff or 0
+    chosen = str(region or '').strip()
+    if len(chosen) == 2 and chosen.isascii() and chosen.isalpha():
+        country = chosen
+    country = country.upper() if len(country) == 2 and country.isascii() and country.isalpha() else 'US'
+    return {'timezone': str(int(offset / 3600)), 'timezone_name': name or 'Etc/UTC', 'tz_offset': int(offset),
+            'region': country}
+
+
+def generate_mobile_fingerprint(region=''):
     fingerprint = dict(secrets.choice(ANDROID_HARDWARE_PROFILES))
-    fingerprint.update(secrets.choice((
-        {'timezone': '0', 'timezone_name': 'Etc/UTC', 'tz_offset': 0, 'region': 'US'},
-        {'timezone': '1', 'timezone_name': 'Africa/Tunis', 'tz_offset': 3600, 'region': 'TN'},
-        {'timezone': '9', 'timezone_name': 'Asia/Tokyo', 'tz_offset': 32400, 'region': 'JP'},
-    )))
+    fingerprint.update(_system_zone(region))
     fingerprint.update(cpu_abi='arm64-v8a', language='en')
     return fingerprint
 
 
-def generate_mobile_device(*, fingerprint=None):
+def generate_mobile_device(*, fingerprint=None, region=''):
     if fingerprint is not None and not isinstance(fingerprint, dict):
         raise ValueError('fingerprint must be an object')
     android_id = secrets.token_hex(8)
@@ -55,12 +69,16 @@ def generate_mobile_device(*, fingerprint=None):
         'aid': '1233', 'device_id': '', 'install_id': '',
         'identifiers': {'android_id': android_id, 'openudid': android_id,
                         'clientudid': str(uuid.uuid4()), 'cdid': str(uuid.uuid4())},
-        'fingerprint': {**generate_mobile_fingerprint(), **copy.deepcopy(fingerprint or {})},
+        'fingerprint': {**generate_mobile_fingerprint(region), **copy.deepcopy(fingerprint or {})},
     }
 
 
-def complete_mobile_device_profile(record=None):
-    """Fill hidden installation fields once, preserving imported/saved values."""
+def complete_mobile_device_profile(record=None, region=''):
+    """Fill hidden installation fields once, preserving imported/saved values.
+
+    ``region`` (the GUI's region box) sets the country of a newly created device; a saved
+    device keeps its own.
+    """
     local = copy.deepcopy({} if record is None else record)
     if not isinstance(local, dict):
         raise ValueError('device_profile must be an object')
@@ -76,7 +94,7 @@ def complete_mobile_device_profile(record=None):
             and (str(fingerprint.get('os_version')), str(fingerprint.get('os_api'))) == earlier):
         for key in ('os_version', 'os_api', 'build_id'):
             fingerprint.pop(key, None)
-    generated = generate_mobile_device(fingerprint=fingerprint)
+    generated = generate_mobile_device(fingerprint=fingerprint, region=region)
     if preset is not None:
         generated['fingerprint'].update({**preset, **fingerprint})
     generated['identifiers'].update({k: v for k, v in identifiers.items() if v})

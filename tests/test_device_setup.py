@@ -57,6 +57,16 @@ class DeviceSetupTests(unittest.TestCase):
         self.assertEqual(first['device_id'], '')
         self.assertEqual(first['install_id'], '')
 
+    def test_new_devices_take_the_chosen_region_and_keep_theirs(self):
+        from Libs.mobile_device_gen import complete_mobile_device_profile
+        fresh = complete_mobile_device_profile({}, region='fr')['fingerprint']
+        self.assertEqual(fresh['region'], 'FR')
+        self.assertIn('tz_offset', fresh)
+        kept = complete_mobile_device_profile({'fingerprint': fresh, 'identifiers': {}}, region='jp')['fingerprint']
+        self.assertEqual(kept['region'], 'FR')   # A saved device keeps its country.
+        auto = complete_mobile_device_profile({}, region='')['fingerprint']
+        self.assertTrue(len(auto['region']) == 2 and auto['region'].isupper())
+
     def test_devices_from_earlier_presets_take_the_os_update(self):
         from Libs.mobile_device_gen import complete_mobile_device_profile
         earlier = generate_mobile_device()

@@ -3574,7 +3574,7 @@ class StreamKeyGeneratorWindow(AccentWindow):
         self.region_combo = EditableComboBox()
         self.region_combo.addItems(REGIONS)
         self.region_combo.setPlaceholderText('Auto (detected region)')
-        self.region_combo.setToolTip('Leave blank to detect the region for the selected client. Enter a two-letter country code to override it; this does not change your account country or server.')
+        self.region_combo.setToolTip('Leave blank to detect the region for the selected client (one request per session). Enter a two-letter country code to use it without that request; new Android devices also take this country and a SIM from it. This does not change your account country or server.')
         self.region_combo.setFixedHeight(36)
         allow_horizontal_shrink(self.region_combo)
         input_layout.addWidget(self.region_combo, 5, 1, 1, 2)
@@ -5499,7 +5499,7 @@ class StreamKeyGeneratorWindow(AccentWindow):
             return
         self.device_initialization_attempted = True
         try:
-            self.devices = prepare_device_profiles(self.saved_device_records())
+            self.devices = prepare_device_profiles(self.saved_device_records(), region=self.region_combo.currentText())
         except (TypeError, ValueError) as exc:
             self.device_initialization_errors = {'setup': str(exc)}
             self.device_setup_status.setText('Device setup failed: ' + str(exc))

@@ -14,8 +14,11 @@ def has_registered_ids(record):
     return True
 
 
-def prepare_device_profiles(records):
-    """Generate missing local fields; never rotate an existing installation."""
+def prepare_device_profiles(records, region=''):
+    """Generate missing local fields; never rotate an existing installation.
+
+    A newly created mobile device takes ``region`` (the region box), else this PC's locale.
+    """
     result = copy.deepcopy(records)
     pc = result.setdefault('pc', {})
     fingerprint = pc.get('fingerprint', {})
@@ -37,5 +40,5 @@ def prepare_device_profiles(records):
             mobile = switch_mobile_platform(mobile, platform)
         result['mobile'] = mobile_record_defaults(mobile)
     else:
-        result['mobile'] = mobile_record_defaults(complete_mobile_device_profile(mobile))
+        result['mobile'] = mobile_record_defaults(complete_mobile_device_profile(mobile, region))
     return result
