@@ -1,8 +1,10 @@
+import secrets
 import time
 import os
 import re
 from collections import OrderedDict
 from threading import Lock
+from urllib.parse import quote
 
 import requests
 try:
@@ -15,22 +17,51 @@ from .studio_release import fetch_live_studio_latest_version
 
 
 STUDIO_CHROME_VERSION = "142.0.7444.48"
-STUDIO_ELECTRON_VERSION = "39.5.1-rc.0"
 STUDIO_SEC_CH_UA = f'"Not_A Brand";v="99", "Chromium";v="{STUDIO_CHROME_VERSION.split(".", 1)[0]}"'
 
 
+def _studio_electron_version(version):
+    # Read from the installed releases: 1.40.2 has rc.0 and 1.42.4 has rc.16.
+    release = tuple(int(part) for part in re.findall(r"\d+", str(version))[:3])
+    return "39.5.1-rc.16" if release >= (1, 42, 4) else "39.5.1-rc.0"
+
+
 def build_live_studio_browser_version(version):
+    electron = _studio_electron_version(version)
     return (
         "5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
         f"(KHTML, like Gecko) TikTokLIVEStudio/{version} Chrome/{STUDIO_CHROME_VERSION} "
-        f"Electron/{STUDIO_ELECTRON_VERSION} TTElectron/{STUDIO_ELECTRON_VERSION} Safari/537.36"
+        f"Electron/{electron} TTElectron/{electron} Safari/537.36"
     )
 
 
 def _new_http_session():
     if curl_requests is not None:
-        return curl_requests.Session(impersonate="chrome")
+        # Chrome's TLS only: its page-navigation headers do not belong in app requests.
+        return curl_requests.Session(impersonate="chrome", default_headers=False)
     return requests.session()
+
+
+def axios_query(params):
+    """Encode a query as axios, LIVE Studio's HTTP client: "+" for a space, !'()*:$, as they are."""
+    pairs = params.items() if hasattr(params, "items") else params
+    return "&".join(
+        f"{quote(str(key), safe='')}=" + quote(str(value), safe="!'()*:$,").replace("%20", "+")
+        for key, value in pairs if value is not None)
+
+
+def studio_ttnet_headers(device_id, store_region_source=""):
+    """What TikTok's network library (TTNet) adds to LIVE Studio's requests."""
+    headers = {"accept-encoding": "gzip, deflate", "x-ss-dp": "8311"}
+    if store_region_source:
+        headers["x-tt-store-region-src"] = store_region_source
+    device = int(device_id) if str(device_id or "").isdigit() else 0
+    if device:
+        # Time (ms, low 32 bits), "10", device ID, one varying byte and app ID, then the first half again.
+        trace = (f"{int(time.time() * 1000) & 0xffffffff:08x}10{device:016x}"
+                 f"{secrets.randbits(8):02x}{8311:04x}")
+        headers["x-tt-trace-id"] = f"00-{trace}-{trace[:16]}-01"
+    return headers
 
 
 _DEFAULT_TNC_DISCOVERY_ENDPOINTS = (
@@ -87,8 +118,12 @@ _NTP_SYNC_STATE = {
 }
 
 
+_CLOCK_START = time.perf_counter()
+
+
 def _perf_now_ms():
-    return time.perf_counter() * 1000.0
+    """JavaScript's performance.now(): milliseconds since the app started."""
+    return (time.perf_counter() - _CLOCK_START) * 1000.0 + 1000.0
 
 
 def get_tiktok_user_agent(session=None):
@@ -117,7 +152,6 @@ def build_common_headers(session=None):
                 'user-agent': get_tiktok_user_agent(session)}
     return {
         "accept": "application/json, text/plain, */*",
-        "accept-language": "en-US",
         "user-agent": get_tiktok_user_agent(session),
         "sec-ch-ua": STUDIO_SEC_CH_UA,
         "sec-ch-ua-mobile": "?0",
@@ -127,7 +161,7 @@ def build_common_headers(session=None):
 
 def attach_webcast_ntp_t0(headers):
     t0_ms = _perf_now_ms()
-    headers["webcast-ntp-t0"] = f"{t0_ms:.3f}"
+    headers["webcast-ntp-t0"] = f"{t0_ms:.1f}".removesuffix(".0")
     return t0_ms
 
 
@@ -224,6 +258,12 @@ def _tnc_discovery_params(session):
 
 def _fetch_strategy_maps(session, timeout):
     headers = build_common_headers(session)
+    if getattr(session, '_tiktok_tnc_params', None) is not None:
+        # The mobile session sends only explicit cookies (see Stream.__init__).
+        cookie = "; ".join(f"{name}={value}" for name in ("store-country-code", "store-idc", "tt-target-idc")
+                           if (value := _session_cookie_value(session, name)))
+        if cookie:
+            headers["cookie"] = cookie
     for endpoint in _tnc_discovery_endpoints(session):
         try:
             response = session.get(

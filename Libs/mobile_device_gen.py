@@ -288,7 +288,7 @@ def _new_http_session():
     except ImportError:
         import requests
         return requests.Session()
-    return curl_requests.Session(impersonate='chrome')
+    return curl_requests.Session(impersonate='chrome', default_headers=False)
 
 
 def register_mobile_device(record, *, session=None, prepare=None, timeout=25):

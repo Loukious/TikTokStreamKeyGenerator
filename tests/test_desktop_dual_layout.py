@@ -109,6 +109,8 @@ class DesktopAccountTests(unittest.TestCase):
              patch.object(stream, 'getServerUrl', return_value='https://example.invalid/'), \
              patch.object(stream, 'getLiveStudioLatestVersion', return_value='1.40.2'), \
              patch.object(stream, '_ensure_region_context'), \
+             patch.object(stream, '_signed_post_form', side_effect=lambda url, **options: stream._signed_get_json(
+                 url, params=options['params'])), \
              patch.object(stream, '_signed_post_json', return_value=threshold(
                  in_list={'source_access_whitelist': False})), \
              patch.object(gui, 'build_endpoint', return_value='https://example.invalid/passport/account/info/v2/'):

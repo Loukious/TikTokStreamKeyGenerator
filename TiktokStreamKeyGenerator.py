@@ -34,7 +34,7 @@ from urllib.parse import urlencode
 
 import requests
 try:
-    from curl_cffi import requests as curl_requests
+    from curl_cffi import CurlOpt, requests as curl_requests
     from curl_cffi.requests import exceptions as curl_exceptions
 except Exception:
     curl_requests = None
@@ -89,12 +89,14 @@ from Libs.device_profiles import has_registered_ids, prepare_device_profiles
 from Libs.domain_routing import (
     STUDIO_SEC_CH_UA,
     attach_webcast_ntp_t0,
+    axios_query,
     build_common_headers,
     build_endpoint,
     build_live_studio_browser_version,
     get_synced_unix_seconds,
     resolve_api_host_candidates,
     resolve_webcast_base_url,
+    studio_ttnet_headers,
     resolve_webcast_host_candidates,
     update_ntp_from_response,
 )
@@ -129,17 +131,19 @@ from Updater import VersionChecker
 
 
 CURL_CFFI_IMPERSONATE = "chrome"
+STUDIO_LOGIN_CHECK_URL = "https://www.tiktok.com/passport/account/info/v2/"
 
 
 def _new_http_session():
     if curl_requests is not None:
-        return curl_requests.Session(impersonate=CURL_CFFI_IMPERSONATE)
+        # Chrome's TLS only: its page-navigation headers do not belong in app requests.
+        return curl_requests.Session(impersonate=CURL_CFFI_IMPERSONATE, default_headers=False)
     return requests.Session()
 
 
 def _http_get(url, **kwargs):
     if curl_requests is not None:
-        return curl_requests.get(url, impersonate=CURL_CFFI_IMPERSONATE, **kwargs)
+        return curl_requests.get(url, impersonate=CURL_CFFI_IMPERSONATE, default_headers=False, **kwargs)
     return requests.get(url, **kwargs)
 
 
@@ -389,6 +393,8 @@ def _build_signature_headers(timestamp, aid="8311", params=None, x_ss_stub=None)
     if _param_value(params, 'device_platform') in ('android', 'iphone', 'ipad'):
         return {}
     device_id = _param_value(params, "device_id")
+    if isinstance(params, dict):
+        params = axios_query(params)  # the exact text _request_json sends
     return signature_headers(
         timestamp,
         aid,
@@ -520,6 +526,10 @@ class Stream:
         self.client = ClientImplementation(kind, record)
         self.s = _new_http_session()
         if self.client.kind == 'mobile':
+            if curl_requests is not None:
+                # The mobile signature covers the Cookie header, so requests set it themselves.
+                # Emptying curl's own jar keeps it from sending a second one.
+                self.s.curl_options = {**self.s.curl_options, CurlOpt.COOKIELIST: b"ALL"}
             self.s._tiktok_tnc_params = {key: value for key, value in self.client.mobile_params(
                 device_id=self.client.record.get('device_id', ''),
                 install_id=self.client.record.get('install_id', '')).items()
@@ -649,6 +659,19 @@ class Stream:
                   or country_code(self._cookie_value('store-country-code')))
         return {'x-tt-store-region': region} if region else {}
 
+    def _studio_transport_headers(self, url, headers, has_body):
+        """Complete a desktop request's headers for the network layer LIVE Studio uses for its host."""
+        headers = dict(headers)
+        if not has_body:
+            headers.pop('content-type', None)
+        if urllib.parse.urlsplit(url).hostname == 'www.tiktok.com':
+            # The login check goes through Chromium instead of TTNet.
+            return {**headers, 'accept-encoding': 'gzip, deflate, br, zstd', 'accept-language': 'en-US',
+                    'sec-fetch-dest': 'empty', 'sec-fetch-mode': 'no-cors', 'sec-fetch-site': 'none',
+                    'priority': 'u=4, i', 'sec-ch-ua': None, 'sec-ch-ua-mobile': None, 'sec-ch-ua-platform': None}
+        return {**headers, **studio_ttnet_headers(self.client.record.get('device_id'),
+                                                  self._cookie_value('store-country-code-src'))}
+
     def _refresh_region_context(self, *, device_id='', install_id='', account_region=''):
         self._region_lookup_attempted = True
         self._account_region = country_code(account_region) or self._account_region
@@ -700,13 +723,6 @@ class Stream:
             {
                 "user-agent": f"Mozilla/{browser_version}",
                 "accept": "application/json, text/plain, */*",
-                "accept-language": "en-US",
-                "content-type": "application/x-www-form-urlencoded; charset=UTF-8",
-                "sec-fetch-dest": "empty",
-                "sec-fetch-mode": "cors",
-                "sec-fetch-site": "cross-site",
-                "sec-fetch-storage-access": "active",
-                "X-SS-DP": "",
                 "sdk_aid": "8311",
                 "sec-ch-ua": STUDIO_SEC_CH_UA,
                 "sec-ch-ua-mobile": "?0",
@@ -743,7 +759,8 @@ class Stream:
             "language": "en",
             "app_language": "en",
             "webcast_language": "en",
-            "priority_region": priority_region,
+            # LIVE Studio leaves the region out until it knows it.
+            **({"priority_region": priority_region} if priority_region else {}),
             "webcast_sdk_version": studio_webcast_sdk_version(version),
             "live_mode": "6",
         }
@@ -798,8 +815,6 @@ class Stream:
         self._apply_live_studio_headers()
         timestamp = get_synced_unix_seconds()
         headers = {
-            "pragma": "no-cache",
-            "cache-control": "no-cache",
             **_build_signature_headers(
                 timestamp,
                 params.get("aid", "8311"),
@@ -820,8 +835,6 @@ class Stream:
         timestamp = get_synced_unix_seconds()
         headers = {
             "content-type": "application/json",
-            "pragma": "no-cache",
-            "cache-control": "no-cache",
             "x-ss-stub": x_ss_stub,
             **_build_signature_headers(
                 timestamp,
@@ -842,20 +855,28 @@ class Stream:
             **({"allow_redirects": False} if not retry else {}),
         )
 
-    def _cookie_account_info(self, priority_region=""):
+    def _cookie_account_info(self, priority_region="", *, device_id=None, install_id=None):
         """Resolve the current cookie account, never a cached GUI account ID."""
+        device_id = str((self.client.record.get('device_id') if device_id is None else device_id) or "")
+        install_id = str((self.client.record.get('install_id') if install_id is None else install_id) or "")
+        params = self._studio_params(device_id=device_id, install_id=install_id, priority_region=priority_region)
         if self.client.kind == 'pc':
+            try:
+                payload = self._signed_post_form(
+                    STUDIO_LOGIN_CHECK_URL, params=params, priority_region=priority_region, timeout=20,
+                    data={'aid': '8311', 'language': 'en', 'need_group_app_id': '1'},
+                    extra_headers={'referer': 'https://www.tiktok.com/ucenter_web/live_studio/login'})
+                return _validated_account_data(payload)
+            except Exception as exc:
+                if not self._is_retryable_request_error(exc):
+                    raise
+            # www.tiktok.com is unreachable from here: ask an API host instead.
+            device_id = device_id or '0'
             params = _apply_passport_sdk_signature({
-                'device_id': str(self.client.record.get('device_id') or '0'),
-                'aid': self.client.aid, 'account_sdk_source': 'web',
-                'sdk_version': PASSPORT_WEB_SDK_VERSION,
-                'verifyFp': 'verify_' + str(self.client.record.get('device_id') or '0'),
+                'device_id': device_id, 'aid': self.client.aid, 'account_sdk_source': 'web',
+                'sdk_version': PASSPORT_WEB_SDK_VERSION, 'verifyFp': 'verify_' + device_id,
                 'webcast_sdk_version': studio_webcast_sdk_version(self.getLiveStudioLatestVersion()),
             })
-        else:
-            params = self._studio_params(device_id=self.client.record.get('device_id', ''),
-                                         install_id=self.client.record.get('install_id', ''),
-                                         priority_region=priority_region)
         payload = self._signed_get_json(
             build_endpoint('api.tiktokv.com', 'passport/account/info/v2/', self.s),
             params=params, priority_region=priority_region, timeout=20)
@@ -911,15 +932,14 @@ class Stream:
             raise RuntimeError('TikTok did not confirm the campaign view event.')
         return response
 
-    def _signed_post_form(self, url, *, params, data, priority_region="", timeout=20, retry=True):
+    def _signed_post_form(self, url, *, params, data, priority_region="", timeout=20, retry=True,
+                          extra_headers=None):
         self._apply_live_studio_headers()
         body = _encode_form_body(data)
         x_ss_stub = _make_x_ss_stub(body)
         timestamp = get_synced_unix_seconds()
         headers = {
             "content-type": "application/x-www-form-urlencoded; charset=UTF-8",
-            "pragma": "no-cache",
-            "cache-control": "no-cache",
             "x-ss-stub": x_ss_stub,
             **_build_signature_headers(
                 timestamp,
@@ -929,6 +949,7 @@ class Stream:
             ),
         }
         headers.update(self._store_region_headers())
+        headers.update(extra_headers or {})
         request = self._request_json_with_webcast_fallback if retry else self._request_json
         return request(
             "POST",
@@ -1011,6 +1032,10 @@ class Stream:
                 headers=dict(prepared.headers), body=exact_body))
             url, params, data, files = prepared.url, None, exact_body, None
             request_headers = dict(prepared.headers)
+        else:
+            request_headers = self._studio_transport_headers(url, request_headers, data is not None or files)
+            if params:
+                url, params = f"{url}?{axios_query(params)}", None
 
         deadline = getattr(self, 'account_info_deadline', None)
         if deadline is not None:
@@ -1192,13 +1217,15 @@ class Stream:
             "close_room_when_close_stream": str(close_room_when_close_stream).lower(),
             "hashtag_id": str(hashtag_id),
             "game_tag_id": str(game_tag_id),
-            "game_bitrate_type": "high",
             "screenshot_cover_status": "1",
             "multi_stream_scene": "1" if multi_stream_scene else "0",
             "multi_stream_source": str(multi_stream_source),
             "is_group_live_session": "false",
             "rtc_net_enabled": "false",
         }
+        data["visible_scope_type"] = "0"  # everyone
+        if str(game_tag_id or "0") != "0":
+            data["game_bitrate_type"] = "high"  # LIVE Studio names a bitrate class only for a game
         data.update(live_settings.room_fields('pc'))
 
         if self.client.kind == 'mobile':
@@ -1230,6 +1257,7 @@ class Stream:
         x_ss_stub = _make_x_ss_stub(body_encoded)
 
         request_headers = {
+            "content-type": "application/x-www-form-urlencoded; charset=UTF-8",
             "x-ss-stub": x_ss_stub,
             **_build_signature_headers(
                 timestamp,
@@ -1438,8 +1466,6 @@ class Stream:
         for _ in range(max(1, int(repeat))):
             request_headers = {
                 "content-type": "application/x-www-form-urlencoded; charset=UTF-8",
-                "pragma": "no-cache",
-                "cache-control": "no-cache",
                 "x-ss-stub": x_ss_stub,
                 **_build_signature_headers(
                     get_synced_unix_seconds(),
@@ -1585,6 +1611,7 @@ class Stream:
                 base_url + "webcast/room/anchor_pre_finish/",
                 params={**params, "room_id": room_id},
                 priority_region=priority_region,
+                extra_headers={"accept": "application/json"},
             )
         except Exception:
             pass
@@ -1596,7 +1623,7 @@ class Stream:
             priority_region=priority_region,
             room_id=room_id,
             stream_id=stream_id,
-            repeat=2,
+            repeat=2 if self.client.kind == "mobile" else 1,
         )
 
         _raise_for_webcast_error(streamInfo, "End stream")
@@ -2136,43 +2163,8 @@ class Stream:
         if self.client.kind == 'mobile':
             return self._get_mobile_account_info(device_id, install_id, priority_region, last_time_hashtag_id)
         base_url = self.getServerUrl()
-        version = self.getLiveStudioLatestVersion()
-        browser_version = build_live_studio_browser_version(version)
-        self.s.headers.update(
-            {
-                "user-agent": f"Mozilla/{browser_version}",
-                "accept": "application/json, text/plain, */*",
-                "accept-language": "en-US",
-                "content-type": "application/x-www-form-urlencoded; charset=UTF-8",
-                "sec-fetch-dest": "empty",
-                "sec-fetch-mode": "cors",
-                "sec-fetch-site": "cross-site",
-                "sec-fetch-storage-access": "active",
-                "X-SS-DP": "",
-                "sdk_aid": "8311",
-                "sec-ch-ua": STUDIO_SEC_CH_UA,
-                "sec-ch-ua-mobile": "?0",
-                "sec-ch-ua-platform": '"Windows"',
-            }
-        )
-
-        verify_fp = f"verify_{device_id}" if device_id else "verify_0"
-        account_params = _apply_passport_sdk_signature(
-            {
-                "device_id": str(device_id) if device_id else "0",
-                "aid": "8311",
-                "account_sdk_source": "web",
-                "sdk_version": PASSPORT_WEB_SDK_VERSION,
-                "verifyFp": verify_fp,
-                "webcast_sdk_version": studio_webcast_sdk_version(version),
-            }
-        )
-        account_payload = self._signed_get_json(
-            build_endpoint("api.tiktokv.com", "passport/account/info/v2/", self.s),
-            params=account_params,
-            priority_region=priority_region,
-        )
-        account_data = _validated_account_data(account_payload)
+        self._apply_live_studio_headers()
+        account_data = self._cookie_account_info(priority_region, device_id=device_id, install_id=install_id)
         self._account_region = country_code(account_data.get('region'))
         self._ensure_region_context(device_id=device_id, install_id=install_id, refresh=True)
         common_params = self._studio_params(
@@ -2225,7 +2217,7 @@ class Stream:
         threshold_payload = None
         try:
             threshold_payload = self._signed_get_json(
-                base_url + "webcast/anchor_tool/threshold/check/",
+                base_url + "webcast/anchor_tool/threshold/check",
                 params=dict(common_params),
                 priority_region=priority_region,
             )
@@ -2347,8 +2339,6 @@ class Stream:
                 params=params,
                 x_ss_stub=x_ss_stub,
             ),
-            "pragma": "no-cache",
-            "cache-control": "no-cache",
         }
         request_headers.update(self._store_region_headers())
 
@@ -2603,6 +2593,8 @@ class LiveStudioBrowserLoginClient:
         headers=None,
         include_x_ss_stub=True,
     ):
+        params = urllib.parse.urlencode(params)  # signed and sent as the same text
+        url, aid = f"{url}?{params}", _param_value(params, "aid", "8311")
         body_encoded = _encode_form_body(data)
         x_ss_stub = _make_x_ss_stub(body_encoded) if include_x_ss_stub else None
         timestamp = get_synced_unix_seconds()
@@ -2613,19 +2605,13 @@ class LiveStudioBrowserLoginClient:
         if x_ss_stub:
             request_headers["x-ss-stub"] = x_ss_stub
         request_headers.update(
-            _build_signature_headers(
-                timestamp,
-                params.get("aid", "8311"),
-                params=params,
-                x_ss_stub=x_ss_stub,
-            )
+            _build_signature_headers(timestamp, aid, params=params, x_ss_stub=x_ss_stub)
         )
 
         t0_ms = attach_webcast_ntp_t0(request_headers)
         response = self.session.request(
             method=method,
             url=url,
-            params=params,
             data=body_encoded,
             headers=request_headers,
             timeout=timeout,

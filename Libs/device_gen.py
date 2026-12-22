@@ -25,7 +25,7 @@ from .domain_routing import (
 
 def _new_http_session():
     if curl_requests is not None:
-        return curl_requests.Session(impersonate="chrome")
+        return curl_requests.Session(impersonate="chrome", default_headers=False)
     return requests.session()
 
 
@@ -250,7 +250,8 @@ def _post_studio(client, url, body, timeout):
         "accept": "application/json, text/plain, */*",
         "content-type": "application/json",
         "user-agent": "TTNetwork PC",
-        "x-ss-dp": "",
+        "accept-encoding": "gzip, deflate",
+        "x-ss-dp": "8311",
         "sdk_aid": "8311",
         "x-ss-stub": hashlib.md5(body).hexdigest(),
     }

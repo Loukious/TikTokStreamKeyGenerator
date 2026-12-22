@@ -126,12 +126,16 @@ class CampaignTests(unittest.TestCase):
         for kind, aid in [('pc', '8311'), ('mobile', '1233')]:
             stream = self.stream(kind)
             with patch.object(gui, 'build_endpoint', return_value='https://api.test/passport/account/info/v2/'), \
+                 patch.object(stream, '_signed_post_form', side_effect=lambda url, **options: stream._signed_get_json(
+                     url, params=options['params'])), \
                  patch.object(stream, '_signed_get_json', return_value={'data': {'user_id_str': '99'}}) as get:
                 self.assertEqual(stream._campaign_account_id(), '99')
                 self.assertEqual(get.call_args.kwargs['params']['aid'], aid)
                 if kind == 'pc':
                     self.assertEqual(get.call_args.kwargs['params']['webcast_sdk_version'], '1402')
             with patch.object(gui, 'build_endpoint', return_value='https://api.test/'), \
+                 patch.object(stream, '_signed_post_form', side_effect=lambda url, **options: stream._signed_get_json(
+                     url, params=options['params'])), \
                  patch.object(stream, '_signed_get_json', return_value={'data': {}}):
                 with self.assertRaises(RuntimeError):
                     stream._campaign_account_id()

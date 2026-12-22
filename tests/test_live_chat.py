@@ -211,6 +211,8 @@ class WorkerTests(unittest.TestCase):
         stream = Mock()
         stream.getServerUrl.return_value = 'https://webcast16-normal.tiktokv.com/'
         stream._webcast_candidate_urls.side_effect = lambda url: [url]
+        stream._store_region_headers.return_value = {'x-tt-store-region': 'tn'}
+        stream._cookie_value.return_value = 'uid'
         stream.s.get.return_value = SimpleNamespace(status_code=200, headers={},
             content=response(bootstrap=True))
         client.cursor, client.internal_ext = 'resume cursor', 'extension + test'
@@ -224,6 +226,9 @@ class WorkerTests(unittest.TestCase):
         self.assertIn('internal_ext=extension%20%2B%20test', query)
         self.assertNotIn('webcast_sdk_version=', query)
         self.assertEqual(args.kwargs['headers']['X-Argus'], 'fixture-signature')
+        self.assertEqual(args.kwargs['headers']['x-tt-store-region-src'], 'uid')
+        self.assertIsNone(args.kwargs['headers']['sdk_aid'])
+        self.assertNotIn('webcast-ntp-t0', args.kwargs['headers'])
         self.assertFalse(args.kwargs['allow_redirects'])
         stream.s.post.assert_not_called()
 

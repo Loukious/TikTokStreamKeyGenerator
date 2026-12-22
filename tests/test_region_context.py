@@ -40,7 +40,7 @@ class RegionTests(unittest.TestCase):
 
     def test_bootstrap_never_assumes_account_country_is_environment(self):
         stream = self.stream()
-        self.assertEqual(stream._studio_params()['priority_region'], '')
+        self.assertNotIn('priority_region', stream._studio_params())
         self.assertEqual(stream._store_region_headers(), {'x-tt-store-region': 'tw'})
         self.discover(stream)
         self.assertEqual(stream._studio_params()['priority_region'], 'tn')
@@ -94,7 +94,7 @@ class RegionTests(unittest.TestCase):
                 return {'status_code': 0, 'data': {'priority_region': 'TN', 'store_region': 'TW'}}
             return {'status_code': 0, 'data': {}}
         with patch.object(stream, 'getServerUrl', return_value='https://webcast.test/'), \
-                patch.object(gui, 'build_endpoint', return_value='https://account.test/passport/info'), \
+                patch.object(stream, '_signed_post_form', side_effect=response), \
                 patch.object(stream, '_signed_get_json', side_effect=response):
             stream.getAccountInfo('111', '222')
         create = [params for url, params in seen if '/create_info/' in url]
@@ -132,7 +132,7 @@ class RegionTests(unittest.TestCase):
                 patch.object(routing, '_get_strategy_maps', return_value=[
                     {'webcast-normal.tiktokv.com': 'webcast-stale.tiktokv.eu'}]) as dispatch:
             self.assertTrue(stream.createStream('Fixture', '5', priority_region='de'))
-        self.assertEqual([call.kwargs['url'] for call in request.call_args_list], [
+        self.assertEqual([call.kwargs['url'].split('?')[0] for call in request.call_args_list], [
             'https://webcast-stale.tiktokv.eu/webcast/room/create/',
             'https://webcast16-normal-no1a.tiktokv.eu/webcast/room/create/',
         ])

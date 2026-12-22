@@ -14,7 +14,7 @@ from urllib.parse import urlencode, urlsplit, urlunsplit, quote
 import requests
 from websockets.sync.client import connect
 
-from Libs.domain_routing import attach_webcast_ntp_t0, get_synced_unix_seconds, update_ntp_from_response
+from Libs.domain_routing import get_synced_unix_seconds, studio_ttnet_headers
 
 MAX_PACKET_BYTES = 8 * 1024 * 1024
 WS_PATH = '/webcast/im/ws_proxy/ws_reuse_supplement/'
@@ -347,12 +347,13 @@ class LiveChatClient:
             if self._stop.is_set():
                 raise InterruptedError()
             query = urlencode(params, quote_via=quote)
-            headers = {'accept': '*/*', 'pragma': 'no-cache', 'cache-control': 'no-cache',
+            # The chat SDK's own XMLHttpRequest, without the app's HTTP client headers.
+            headers = {'accept': '*/*', 'content-type': 'application/x-www-form-urlencoded; charset=UTF-8',
+                       'sdk_aid': None, **stream._store_region_headers(),
+                       **studio_ttnet_headers(params.get('device_id'), stream._cookie_value('store-country-code-src')),
                        **self.signature_builder(get_synced_unix_seconds(), '8311', params=query)}
-            t0 = attach_webcast_ntp_t0(headers)
             response = stream.s.get(candidate + '?' + query, headers=headers,
                                     timeout=12, allow_redirects=False)
-            update_ntp_from_response(t0, response)
             if response.status_code != 200:
                 if index + 1 < len(candidates) and response.status_code in (403, 404, 421, 500, 502, 503, 504):
                     continue

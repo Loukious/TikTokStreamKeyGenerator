@@ -160,7 +160,7 @@ def _exchange(record, exchange, token, user_agent, http_post):
 def _default_post(url, headers, body):
     from curl_cffi import requests
     response = requests.post(url, headers=headers, data=body, timeout=15, impersonate='chrome',
-                             allow_redirects=False)
+                             default_headers=False, allow_redirects=False)
     return response.status_code, response.content
 
 
