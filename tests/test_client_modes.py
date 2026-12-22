@@ -545,22 +545,63 @@ class ModeTests(unittest.TestCase):
             self.assertEqual(headers['user-agent'], os.getenv('TIKTOK_USER_AGENT', f'Mozilla/{browser}'))
             self.assertEqual(headers['sec-ch-ua'], '"Not_A Brand";v="99", "Chromium";v="142"')
 
-    def test_pc_registration_saves_the_actual_fingerprint(self):
+    def test_pc_registration_matches_live_studio(self):
+        from urllib.parse import urlsplit
         from Libs import device_gen
-        fingerprint = device_gen.generate_desktop_fingerprint()
+        zone = {'timezone': '1', 'timezone_name': 'Europe/Berlin', 'tz_offset': 3600, 'region': 'DE'}
+        with patch.object(device_gen, '_system_zone', return_value=zone), \
+             patch.object(device_gen, '_icu_zone_name', return_value='Central European Standard Time'):
+            fingerprint = device_gen.generate_desktop_fingerprint()
+        self.assertEqual(fingerprint['tz_name'], 'Central European Standard Time')
+        self.assertIn(fingerprint['os_version'], ('10.0.26100', '10.0.26200'))
         session = unittest.mock.Mock(headers={})
-        session.post.return_value.json.return_value = {'device_id': '111', 'install_id': '222'}
-        with patch.object(device_gen, 'generate_private_pc_identifiers', return_value=('uuid', 'serial')), \
-             patch.object(device_gen, 'generate_desktop_fingerprint', return_value=fingerprint), \
-             patch.object(device_gen, 'fetch_live_studio_latest_version', return_value='1.27.0'), \
-             patch.object(device_gen, 'get_device_register_endpoint', return_value='https://test/'), \
+        session.post.return_value.json.return_value = {'device_id': 111, 'install_id_str': '222'}
+        sealed = []
+        with patch.object(device_gen, 'fetch_live_studio_latest_version', return_value='1.42.4'), \
+             patch.object(device_gen, 'build_endpoint', side_effect=lambda host, path, **_: f'https://{host}{path}'), \
+             patch.object(device_gen, 'update_ntp_from_response'), \
+             patch.object(device_gen, 'log_encrypt', side_effect=lambda text, **_: sealed.append(text) or b'sealed'):
+            record = device_gen.register_desktop_device_identifiers(
+                session, device_profile={'fingerprint': fingerprint}, return_profile=True)
+        self.assertEqual((record['device_id'], record['install_id']), ('111', '222'))
+        self.assertEqual(record['fingerprint'], fingerprint)
+        pc_uuid = record['identifiers']['pc_uuid']
+        self.assertEqual(pc_uuid[36:], 'fake_manufacturerfake_modelGMT+0100' + fingerprint['mac'])
+        self.assertEqual(record['identifiers']['pc_serial'], 'fake_serialNum')
+        header = json.loads(sealed[0])['header']
+        self.assertEqual((header['device_platform'], header['device_model']), ('windows', 'fake_model'))
+        self.assertEqual((header['pc_uuid'], header['time_zone']), (pc_uuid, 'GMT+0100'))
+
+        register, activate = session.post.call_args_list
+        url = urlsplit(register.args[0])
+        self.assertEqual(url.path, '/service/2/desktop/device_register/')
+        self.assertTrue(url.query.startswith(
+            f"aid=8311&channel=studio&os=Windows&os_version={fingerprint['os_version']}&device_type=windows"
+            f"&device_platform=windows&version_code=1.42.4&pc_uuid={pc_uuid}&pc_serial=fake_serialNum"
+            "&aid=8311&app_name=tiktok_live_studio&device_id=0&install_id=0&"))
+        self.assertIn('&timezone_name=Europe%2FBerlin&', url.query)
+        self.assertIn('+(Windows+NT+10.0;+Win64;+x64)+'.replace(';', '%3B'), url.query)
+        url = urlsplit(activate.args[0])
+        self.assertEqual(url.path, '/service/2/app_alert_check/')
+        self.assertTrue(url.query.startswith(
+            'aid=8311&app_name=tiktok_live_studio&channel=studio&device_id=111&iid=222&os=Windows'
+            f'&device_platform=windows&version_code=1.42.4&pc_uuid={pc_uuid}&pc_serial=fake_serialNum&aid=8311&'))
+        self.assertEqual(activate.kwargs['data'], b'{}')
+
+    def test_pc_registration_keeps_issued_ids_when_activation_fails(self):
+        from Libs import device_gen
+        issued = unittest.mock.Mock()
+        issued.json.return_value = {'device_id': '111', 'install_id': '222'}
+        session = unittest.mock.Mock(headers={})
+        session.post.side_effect = [issued, OSError('offline')]
+        saved = {'identifiers': {'pc_uuid': 'uuid', 'pc_serial': 'serial'},
+                 'fingerprint': device_gen.generate_desktop_fingerprint()}
+        with patch.object(device_gen, 'fetch_live_studio_latest_version', return_value='1.42.4'), \
+             patch.object(device_gen, 'build_endpoint', return_value='https://test/'), \
              patch.object(device_gen, 'update_ntp_from_response'):
-            record = device_gen.register_desktop_device_identifiers(session, return_profile=True)
-            self.assertEqual(record['fingerprint'], fingerprint)
-            self.assertEqual(record['identifiers'], {'pc_uuid': 'uuid', 'pc_serial': 'serial'})
-            query = dict(session.post.call_args.kwargs['params'])
-            self.assertEqual(query['screen_width'], fingerprint['screen_width'])
-            self.assertEqual(query['timezone_name'], fingerprint['timezone_name'])
+            record = device_gen.register_desktop_device_identifiers(session, device_profile=saved, return_profile=True)
+        self.assertEqual((record['device_id'], record['install_id']), ('111', '222'))
+        self.assertEqual(record['identifiers'], saved['identifiers'])
 
     def test_proxy_uses_selected_signature_and_single_mobile_canvas(self):
         from Libs import ffmpeg_sei_proxy as proxy

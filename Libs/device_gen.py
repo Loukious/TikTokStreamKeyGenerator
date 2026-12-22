@@ -1,8 +1,9 @@
+import ctypes
 import json
 import hashlib
 import random
-import string
 import uuid
+from urllib.parse import quote
 
 import requests
 try:
@@ -11,7 +12,7 @@ except Exception:
     curl_requests = None
 
 from .log_encrypt_codec import DEFAULT_LOG_ENCRYPT_KEY, log_encrypt
-from .mobile_device_gen import register_mobile_device_identifiers
+from .mobile_device_gen import _system_zone, register_mobile_device_identifiers
 from .studio_release import fetch_live_studio_latest_version, studio_webcast_sdk_version
 from .domain_routing import (
     attach_webcast_ntp_t0,
@@ -29,19 +30,16 @@ def _new_http_session():
 
 
 DEVICE_REGISTER_PATH = "/service/2/desktop/device_register/"
+APP_ALERT_CHECK_PATH = "/service/2/app_alert_check/"
 
-DESKTOP_DEVICE_MODELS = (
-    "z790 taichi lite",
-    "rog strix b760-f",
-    "b550 aorus elite",
-    "prime z690-p",
-    "tomahawk x670e",
-)
+# LIVE Studio reads the PC's identity with WMIC, which current Windows 11 no longer
+# installs. It then sends these literal values and a random UUID it saves itself.
+DESKTOP_MANUFACTURER = "fake_manufacturer"
+DESKTOP_DEVICE_MODEL = "fake_model"
+DESKTOP_SERIAL = "fake_serialNum"
 
+# Windows 11 releases without WMIC (24H2 and 25H2).
 WINDOWS_OS_VERSIONS = (
-    "10.0.19045",
-    "10.0.22621",
-    "10.0.22631",
     "10.0.26100",
     "10.0.26200",
 )
@@ -53,40 +51,6 @@ COMMON_RESOLUTIONS = (
     "1366x768",
 )
 
-TIMEZONE_PROFILES = (
-    {
-        "timezone_name": "Africa/Tunis",
-        "time_zone": "GMT+0100",
-        "tz_name": "Central European Standard Time",
-        "tz_offset": 3600,
-    },
-    {
-        "timezone_name": "Europe/Berlin",
-        "time_zone": "GMT+0100",
-        "tz_name": "W. Europe Standard Time",
-        "tz_offset": 3600,
-    },
-    {
-        "timezone_name": "Europe/London",
-        "time_zone": "GMT+0000",
-        "tz_name": "GMT Standard Time",
-        "tz_offset": 0,
-    },
-    {
-        "timezone_name": "America/New_York",
-        "time_zone": "GMT-0500",
-        "tz_name": "Eastern Standard Time",
-        "tz_offset": -18000,
-    },
-    {
-        "timezone_name": "Asia/Kolkata",
-        "time_zone": "GMT+0530",
-        "tz_name": "India Standard Time",
-        "tz_offset": 19800,
-    },
-)
-
-
 def get_device_register_endpoint(session=None):
     return build_endpoint(
         "log.tiktokv.com",
@@ -95,11 +59,56 @@ def get_device_register_endpoint(session=None):
     )
 
 
-def generate_private_pc_identifiers():
-    serial_chars = string.ascii_lowercase + string.digits
-    pc_serial = "".join(random.choices(serial_chars, k=20))
-    pc_uuid = f"{uuid.uuid4()}-{''.join(random.choices(serial_chars, k=16))}"
-    return pc_uuid, pc_serial
+def generate_private_pc_identifiers(fingerprint):
+    """pc_uuid as LIVE Studio joins it: UUID, manufacturer, model, GMT offset, MAC."""
+    pc_uuid = (f"{uuid.uuid4()}{DESKTOP_MANUFACTURER}{fingerprint['device_model']}"
+               f"{fingerprint['time_zone']}{fingerprint['mac']}")
+    return pc_uuid, DESKTOP_SERIAL
+
+
+def _icu_zone_name(zone_id):
+    """The zone's current English name from Windows' ICU, which Electron's Date also uses."""
+    try:
+        icu = ctypes.CDLL("icu")
+        icu.ucal_open.restype = ctypes.c_void_p
+        icu.ucal_open.argtypes = (ctypes.c_wchar_p, ctypes.c_int32, ctypes.c_char_p, ctypes.c_int,
+                                  ctypes.POINTER(ctypes.c_int))
+        icu.ucal_inDaylightTime.restype = ctypes.c_int8
+        icu.ucal_inDaylightTime.argtypes = (ctypes.c_void_p, ctypes.POINTER(ctypes.c_int))
+        icu.ucal_getTimeZoneDisplayName.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_char_p,
+                                                    ctypes.c_wchar_p, ctypes.c_int32,
+                                                    ctypes.POINTER(ctypes.c_int))
+        icu.ucal_close.argtypes = (ctypes.c_void_p,)
+        status = ctypes.c_int(0)
+        calendar = icu.ucal_open(zone_id, len(zone_id), b"en_US", 0, ctypes.byref(status))
+        if status.value > 0 or not calendar:
+            return ""
+        try:
+            # UCalendarDisplayNameType: UCAL_STANDARD = 0, UCAL_DST = 2.
+            kind = 2 if icu.ucal_inDaylightTime(calendar, ctypes.byref(status)) else 0
+            name = ctypes.create_unicode_buffer(128)
+            icu.ucal_getTimeZoneDisplayName(calendar, kind, b"en_US", name, 128, ctypes.byref(status))
+            return "" if status.value > 0 else name.value
+        finally:
+            icu.ucal_close(calendar)
+    except (OSError, AttributeError):
+        return ""
+
+
+def _desktop_zone():
+    """This PC's timezone in the forms JavaScript's Date and Intl give it."""
+    zone = _system_zone()
+    offset = zone["tz_offset"]
+    hours, minutes = divmod(abs(offset) // 60, 60)
+    sign = "-" if offset < 0 else "+"
+    # ICU itself falls back to this form for zones without a name.
+    unnamed = f"GMT{sign}{hours:02d}:{minutes:02d}" if offset else "GMT"
+    return {
+        "timezone_name": zone["timezone_name"],
+        "time_zone": f"GMT{sign}{hours:02d}{minutes:02d}",
+        "tz_name": _icu_zone_name(zone["timezone_name"]) or unnamed,
+        "tz_offset": offset,
+    }
 
 
 def generate_random_mac():
@@ -114,34 +123,22 @@ def _split_resolution(resolution):
 
 
 def generate_desktop_fingerprint():
-    timezone_profile = random.choice(TIMEZONE_PROFILES)
     resolution = random.choice(COMMON_RESOLUTIONS)
     screen_width, screen_height = _split_resolution(resolution)
     return {
         "mac": generate_random_mac(),
         "os_version": random.choice(WINDOWS_OS_VERSIONS),
-        "device_model": random.choice(DESKTOP_DEVICE_MODELS),
-        "timezone_name": timezone_profile["timezone_name"],
-        "time_zone": timezone_profile["time_zone"],
-        "tz_name": timezone_profile["tz_name"],
-        "tz_offset": timezone_profile["tz_offset"],
+        "device_model": DESKTOP_DEVICE_MODEL,
+        **_desktop_zone(),
         "resolution": resolution,
         "screen_width": screen_width,
         "screen_height": screen_height,
     }
 
 
-def _build_device_register_query_params(version, pc_uuid, pc_serial, browser_version, fingerprint):
+def _common_query_params(version, browser_version, fingerprint):
+    """What LIVE Studio's HTTP client appends to every request while no device is saved."""
     return [
-        ("aid", "8311"),
-        ("channel", "studio"),
-        ("os", "Windows"),
-        ("os_version", fingerprint["os_version"]),
-        ("device_type", "PC"),
-        ("device_platform", "PC"),
-        ("version_code", version),
-        ("pc_uuid", pc_uuid),
-        ("pc_serial", pc_serial),
         ("aid", "8311"),
         ("app_name", "tiktok_live_studio"),
         ("device_id", "0"),
@@ -164,13 +161,54 @@ def _build_device_register_query_params(version, pc_uuid, pc_serial, browser_ver
     ]
 
 
+def _studio_url(endpoint, own_params, common_params):
+    """Join the URL as LIVE Studio does.
+
+    The app writes its own parameters unescaped (pc_uuid keeps a literal "+"), and axios
+    encodes the common ones, with "+" for a space.
+    """
+    own = "&".join(f"{key}={quote(str(value), safe='+:')}" for key, value in own_params)
+    common = "&".join(f"{key}={quote(str(value), safe=chr(39) + '!()*:$,').replace('%20', '+')}"
+                      for key, value in common_params)
+    return f"{endpoint}?{own}&{common}"
+
+
+def _build_device_register_query_params(version, pc_uuid, pc_serial, fingerprint):
+    return [
+        ("aid", "8311"),
+        ("channel", "studio"),
+        ("os", "Windows"),
+        ("os_version", fingerprint["os_version"]),
+        ("device_type", "windows"),
+        ("device_platform", "windows"),
+        ("version_code", version),
+        ("pc_uuid", pc_uuid),
+        ("pc_serial", pc_serial),
+    ]
+
+
+def _build_app_alert_check_query_params(version, device_id, install_id, pc_uuid, pc_serial):
+    return [
+        ("aid", "8311"),
+        ("app_name", "tiktok_live_studio"),
+        ("channel", "studio"),
+        ("device_id", device_id),
+        ("iid", install_id),
+        ("os", "Windows"),
+        ("device_platform", "windows"),
+        ("version_code", version),
+        ("pc_uuid", pc_uuid),
+        ("pc_serial", pc_serial),
+    ]
+
+
 def _build_device_register_payload(version, pc_uuid, pc_serial, fingerprint):
     return {
         "header": {
             "device_id": 0,
             "install_id": 0,
             "os": "Windows",
-            "device_platform": "PC",
+            "device_platform": "windows",
             "sdk_version": "1.0.2",
             "aid": "8311",
             "mc": fingerprint["mac"],
@@ -195,6 +233,22 @@ def _build_device_register_payload(version, pc_uuid, pc_serial, fingerprint):
     }
 
 
+def _post_studio(client, url, body, timeout):
+    headers = {
+        "accept": "application/json, text/plain, */*",
+        "content-type": "application/json",
+        "user-agent": "TTNetwork PC",
+        "x-ss-dp": "",
+        "sdk_aid": "8311",
+        "x-ss-stub": hashlib.md5(body).hexdigest(),
+    }
+    t0_ms = attach_webcast_ntp_t0(headers)
+    response = client.post(url, headers=headers, data=body, timeout=timeout)
+    update_ntp_from_response(t0_ms, response)
+    response.raise_for_status()
+    return response.json()
+
+
 def register_desktop_device_identifiers(session=None, timeout=25, *, device_profile=None, return_profile=False):
     close_session = session is None
     client = session if session is not None else _new_http_session()
@@ -203,24 +257,17 @@ def register_desktop_device_identifiers(session=None, timeout=25, *, device_prof
 
         version = fetch_live_studio_latest_version()
         saved = device_profile or {}
+        fingerprint = saved.get('fingerprint') or generate_desktop_fingerprint()
         identifiers = saved.get('identifiers') or {}
         if identifiers.get('pc_uuid') and identifiers.get('pc_serial'):
             pc_uuid, pc_serial = identifiers['pc_uuid'], identifiers['pc_serial']
         else:
-            pc_uuid, pc_serial = generate_private_pc_identifiers()
-        fingerprint = saved.get('fingerprint') or generate_desktop_fingerprint()
+            pc_uuid, pc_serial = generate_private_pc_identifiers(fingerprint)
         browser_version = build_live_studio_browser_version(version)
+        common = _common_query_params(version, browser_version, fingerprint)
 
-        params = _build_device_register_query_params(
-            version,
-            pc_uuid,
-            pc_serial,
-            browser_version,
-            fingerprint,
-        )
         payload = _build_device_register_payload(version, pc_uuid, pc_serial, fingerprint)
-        payload_text = json.dumps(payload, separators=(",", ":"))
-
+        payload_text = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
         encrypted_payload = log_encrypt(
             payload_text,
             magic_number=29795,
@@ -228,36 +275,26 @@ def register_desktop_device_identifiers(session=None, timeout=25, *, device_prof
             sub_version=3,
             key=DEFAULT_LOG_ENCRYPT_KEY,
         )
-
-        headers = {
-            "accept": "application/json, text/plain, */*",
-            "content-type": "application/json",
-            "user-agent": "TTNetwork PC",
-            "x-ss-dp": "",
-            "sdk_aid": "8311",
-            "x-ss-stub": hashlib.md5(encrypted_payload).hexdigest(),
-        }
-        t0_ms = attach_webcast_ntp_t0(headers)
-
-        device_register_endpoint = get_device_register_endpoint(client)
-
-        response = client.post(
-            device_register_endpoint,
-            params=params,
-            headers=headers,
-            data=encrypted_payload,
-            timeout=timeout,
-        )
-        update_ntp_from_response(t0_ms, response)
-        response.raise_for_status()
-
-        response_data = response.json()
+        response_data = _post_studio(client, _studio_url(
+            get_device_register_endpoint(client),
+            _build_device_register_query_params(version, pc_uuid, pc_serial, fingerprint),
+            common), encrypted_payload, timeout)
         source = response_data.get("data", response_data)
-        device_id = str(source.get("device_id", "")).strip()
-        install_id = str(source.get("install_id", "")).strip()
+        device_id = str(source.get("device_id_str") or source.get("device_id") or "").strip()
+        install_id = str(source.get("install_id_str") or source.get("install_id") or "").strip()
 
         if not device_id or device_id == "0" or not install_id or install_id == "0":
             raise RuntimeError(f"Device registration failed: {response_data}")
+
+        # LIVE Studio activates the new installation right away. The IDs are already
+        # issued, so a failure here does not lose them.
+        try:
+            _post_studio(client, _studio_url(
+                build_endpoint("log.tiktokv.com", APP_ALERT_CHECK_PATH, session=client),
+                _build_app_alert_check_query_params(version, device_id, install_id, pc_uuid, pc_serial),
+                common), b"{}", timeout)
+        except Exception as exc:
+            print(f"LIVE Studio activation check failed: {type(exc).__name__}")
 
         if return_profile:
             return {'device_id': device_id, 'install_id': install_id, 'aid': '8311',

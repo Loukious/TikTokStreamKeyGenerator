@@ -2545,6 +2545,7 @@ class LiveStudioBrowserLoginClient:
         self.user_agent = f"Mozilla/{self.browser_version}"
         self.device_id = str(device_id).strip() if device_id else "0"
         self.install_id = str(install_id).strip() if install_id else "0"
+        self.fingerprint = device_records(_load_config_file()).get('pc', {}).get('fingerprint', {})
         self.qr_client_secret = ""
         self.qr_domain = ""
         self._passport_domain = ""
@@ -2577,9 +2578,9 @@ class LiveStudioBrowserLoginClient:
             "channel": "studio",
             "version_code": self.version,
             "device_platform": "windows",
-            "timezone_name": "Africa/Tunis",
-            "screen_width": "1920",
-            "screen_height": "1080",
+            "timezone_name": str(self.fingerprint.get('timezone_name', 'Africa/Tunis')),
+            "screen_width": str(self.fingerprint.get('screen_width', '1920')),
+            "screen_height": str(self.fingerprint.get('screen_height', '1080')),
             "browser_language": "en-US",
             "browser_platform": "Win32",
             "browser_name": "Mozilla",
