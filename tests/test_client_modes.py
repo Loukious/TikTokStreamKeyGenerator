@@ -553,7 +553,8 @@ class ModeTests(unittest.TestCase):
              patch.object(device_gen, '_icu_zone_name', return_value='Central European Standard Time'):
             fingerprint = device_gen.generate_desktop_fingerprint()
         self.assertEqual(fingerprint['tz_name'], 'Central European Standard Time')
-        self.assertIn(fingerprint['os_version'], ('10.0.26100', '10.0.26200'))
+        self.assertIn(fingerprint['os_version'], ('10.0.19045', '10.0.22621', '10.0.22631'))
+        self.assertIn((fingerprint['manufacturer'], fingerprint['device_model']), device_gen.DESKTOP_SYSTEMS)
         session = unittest.mock.Mock(headers={})
         session.post.return_value.json.return_value = {'device_id': 111, 'install_id_str': '222'}
         sealed = []
@@ -566,18 +567,21 @@ class ModeTests(unittest.TestCase):
         self.assertEqual((record['device_id'], record['install_id']), ('111', '222'))
         self.assertEqual(record['fingerprint'], fingerprint)
         pc_uuid = record['identifiers']['pc_uuid']
-        self.assertEqual(pc_uuid[36:], 'fake_manufacturerfake_modelGMT+0100' + fingerprint['mac'])
-        self.assertEqual(record['identifiers']['pc_serial'], 'fake_serialNum')
+        self.assertEqual(pc_uuid[36:], fingerprint['manufacturer'] + fingerprint['device_model'] + 'GMT+0100' + fingerprint['mac'])
+        pc_serial = record['identifiers']['pc_serial']
+        self.assertRegex(pc_serial, r'^0025_38[0-9a-f]{2}_[0-9a-f]{4}_[0-9a-f]{4}\.$')
         header = json.loads(sealed[0])['header']
-        self.assertEqual((header['device_platform'], header['device_model']), ('windows', 'fake_model'))
+        self.assertEqual((header['device_platform'], header['device_model']), ('windows', fingerprint['device_model']))
         self.assertEqual((header['pc_uuid'], header['time_zone']), (pc_uuid, 'GMT+0100'))
+        self.assertNotIn('fake', sealed[0])
+        sent_uuid = pc_uuid.replace(' ', '%20')
 
         register, activate = session.post.call_args_list
         url = urlsplit(register.args[0])
         self.assertEqual(url.path, '/service/2/desktop/device_register/')
         self.assertTrue(url.query.startswith(
             f"aid=8311&channel=studio&os=Windows&os_version={fingerprint['os_version']}&device_type=windows"
-            f"&device_platform=windows&version_code=1.42.4&pc_uuid={pc_uuid}&pc_serial=fake_serialNum"
+            f"&device_platform=windows&version_code=1.42.4&pc_uuid={sent_uuid}&pc_serial={pc_serial}"
             "&aid=8311&app_name=tiktok_live_studio&device_id=0&install_id=0&"))
         self.assertIn('&timezone_name=Europe%2FBerlin&', url.query)
         self.assertIn('+(Windows+NT+10.0;+Win64;+x64)+'.replace(';', '%3B'), url.query)
@@ -585,7 +589,7 @@ class ModeTests(unittest.TestCase):
         self.assertEqual(url.path, '/service/2/app_alert_check/')
         self.assertTrue(url.query.startswith(
             'aid=8311&app_name=tiktok_live_studio&channel=studio&device_id=111&iid=222&os=Windows'
-            f'&device_platform=windows&version_code=1.42.4&pc_uuid={pc_uuid}&pc_serial=fake_serialNum&aid=8311&'))
+            f'&device_platform=windows&version_code=1.42.4&pc_uuid={sent_uuid}&pc_serial={pc_serial}&aid=8311&'))
         self.assertEqual(activate.kwargs['data'], b'{}')
 
     def test_pc_registration_keeps_issued_ids_when_activation_fails(self):

@@ -32,16 +32,23 @@ def _new_http_session():
 DEVICE_REGISTER_PATH = "/service/2/desktop/device_register/"
 APP_ALERT_CHECK_PATH = "/service/2/app_alert_check/"
 
-# LIVE Studio reads the PC's identity with WMIC, which current Windows 11 no longer
-# installs. It then sends these literal values and a random UUID it saves itself.
-DESKTOP_MANUFACTURER = "fake_manufacturer"
-DESKTOP_DEVICE_MODEL = "fake_model"
-DESKTOP_SERIAL = "fake_serialNum"
+# Random values in the form LIVE Studio gets from WMIC, lowercased; nothing is read from this
+# PC. System maker and product name as these boards' firmware reports them
+# (linux-hardware.org DMI probes).
+DESKTOP_SYSTEMS = (
+    ("gigabyte technology co., ltd.", "b450 aorus elite"),
+    ("gigabyte technology co., ltd.", "b450m aorus elite"),
+    ("gigabyte technology co., ltd.", "b550 aorus elite v2"),
+    ("micro-star international co., ltd.", "ms-7c56"),
+    ("micro-star international co., ltd.", "ms-7c91"),
+    ("micro-star international co., ltd.", "ms-7c95"),
+)
 
-# Windows 11 releases without WMIC (24H2 and 25H2).
+# Windows releases that include WMIC (10 22H2, 11 22H2 and 23H2). Later ones do not have it.
 WINDOWS_OS_VERSIONS = (
-    "10.0.26100",
-    "10.0.26200",
+    "10.0.19045",
+    "10.0.22621",
+    "10.0.22631",
 )
 
 COMMON_RESOLUTIONS = (
@@ -60,10 +67,13 @@ def get_device_register_endpoint(session=None):
 
 
 def generate_private_pc_identifiers(fingerprint):
-    """pc_uuid as LIVE Studio joins it: UUID, manufacturer, model, GMT offset, MAC."""
-    pc_uuid = (f"{uuid.uuid4()}{DESKTOP_MANUFACTURER}{fingerprint['device_model']}"
+    """pc_uuid as LIVE Studio joins it (UUID, maker, model, GMT offset, MAC), and the disk serial."""
+    pc_uuid = (f"{uuid.uuid4()}{fingerprint.get('manufacturer', '')}{fingerprint['device_model']}"
                f"{fingerprint['time_zone']}{fingerprint['mac']}")
-    return pc_uuid, DESKTOP_SERIAL
+    # Windows reports an NVMe disk's EUI-64; 00-25-38 is Samsung's prefix.
+    eui = f"002538{random.getrandbits(40):010x}"
+    pc_serial = "_".join(eui[start:start + 4] for start in range(0, 16, 4)) + "."
+    return pc_uuid, pc_serial
 
 
 def _icu_zone_name(zone_id):
@@ -125,10 +135,12 @@ def _split_resolution(resolution):
 def generate_desktop_fingerprint():
     resolution = random.choice(COMMON_RESOLUTIONS)
     screen_width, screen_height = _split_resolution(resolution)
+    manufacturer, model = random.choice(DESKTOP_SYSTEMS)
     return {
         "mac": generate_random_mac(),
         "os_version": random.choice(WINDOWS_OS_VERSIONS),
-        "device_model": DESKTOP_DEVICE_MODEL,
+        "manufacturer": manufacturer,
+        "device_model": model,
         **_desktop_zone(),
         "resolution": resolution,
         "screen_width": screen_width,
@@ -164,10 +176,10 @@ def _common_query_params(version, browser_version, fingerprint):
 def _studio_url(endpoint, own_params, common_params):
     """Join the URL as LIVE Studio does.
 
-    The app writes its own parameters unescaped (pc_uuid keeps a literal "+"), and axios
-    encodes the common ones, with "+" for a space.
+    The app writes its own parameters unescaped (pc_uuid keeps a literal "+"; only its spaces
+    become %20), and axios encodes the common ones, with "+" for a space.
     """
-    own = "&".join(f"{key}={quote(str(value), safe='+:')}" for key, value in own_params)
+    own = "&".join(f"{key}={quote(str(value), safe='+:,')}" for key, value in own_params)
     common = "&".join(f"{key}={quote(str(value), safe=chr(39) + '!()*:$,').replace('%20', '+')}"
                       for key, value in common_params)
     return f"{endpoint}?{own}&{common}"
