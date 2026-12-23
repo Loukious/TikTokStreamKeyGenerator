@@ -1,12 +1,15 @@
 import json
 import os
+import re
 import time
+from itertools import count
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
 from curl_cffi import requests
 from Libs.app_paths import read_signer_config
 from Libs.error_reporting import HostedSignerError, SignerFailureKind
+from Libs.studio_release import fetch_live_studio_latest_version
 
 try:
     from Libs.rapidapi_quota import update_from_headers as _update_quota_headers
@@ -42,6 +45,8 @@ except Exception:
     except Exception:
         _app_logs_dir = None
 
+# LIVE Studio's security SDK numbers the requests it signs from 1 at each start.
+_REQUEST_COUNT = count(1)
 APP_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_RAPIDAPI_URL = "https://tiktok-live-studio-api-signer1.p.rapidapi.com/"
 DEFAULT_RAPIDAPI_HOST = "tiktok-live-studio-api-signer1.p.rapidapi.com"
@@ -281,6 +286,11 @@ def signature_headers(
         "params": params or "",
         "stub": x_ss_stub or "",
     }
+    if implementation == 'pc':
+        # The SDK signs with the installed release even when the query names another version.
+        release = re.search(r'(?:^|&)version_code=(\d+\.\d+\.\d+)(?=&|$)', params) if isinstance(params, str) else None
+        payload.update(app_version=release[1] if release else fetch_live_studio_latest_version(),
+                       request_count=next(_REQUEST_COUNT))
     if implementation in ('mobile', 'ios'):
         payload.update(implementation=implementation, url=url, headers=request_headers or {},
                        body_base64=body_base64, install_id=str(install_id or ''))

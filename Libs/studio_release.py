@@ -13,7 +13,7 @@ import requests
 from .app_paths import logs_dir
 
 
-MIN_LIVE_STUDIO_VERSION = '1.40.2'
+MIN_LIVE_STUDIO_VERSION = '1.42.4'  # the release whose security SDK the signing API reproduces
 STUDIO_SETTINGS_URL = 'https://webcast.tiktokv.com/service/settings/v3/'
 CHECK_INTERVAL = 15 * 60
 RETRY_INTERVAL = 60

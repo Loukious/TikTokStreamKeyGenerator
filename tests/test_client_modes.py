@@ -607,6 +607,19 @@ class ModeTests(unittest.TestCase):
         self.assertEqual((record['device_id'], record['install_id']), ('111', '222'))
         self.assertEqual(record['identifiers'], saved['identifiers'])
 
+    def test_desktop_signing_sends_the_app_version_and_a_running_count(self):
+        from Libs import signers
+        output = {'x-khronos': '1', 'x-ladon': 'l', 'x-argus': 'a'}
+        with patch.object(signers, '_should_use_api', return_value=True), \
+             patch.object(signers, 'fetch_live_studio_latest_version', return_value='1.42.4'), \
+             patch.object(signers, '_post_signatures', return_value=output) as send:
+            for query in ('aid=8311&version_code=1.43.1&x=1', 'aid=8311&version_code=300400', None):
+                signers.signature_headers(1700000000, params=query)
+        payloads = [call.args[0] for call in send.call_args_list]
+        self.assertEqual([p['app_version'] for p in payloads], ['1.43.1', '1.42.4', '1.42.4'])
+        first = payloads[0]['request_count']
+        self.assertEqual([p['request_count'] for p in payloads], [first, first + 1, first + 2])
+
     def test_proxy_uses_selected_signature_and_single_mobile_canvas(self):
         from Libs import ffmpeg_sei_proxy as proxy
         outputs = {'frametype': '2', 'signinfo': 'i', 'signvalue': 'v', 'signversion': '2.0', 'lid': '123'}
