@@ -111,7 +111,7 @@ class WireTests(unittest.TestCase):
                 'x-bd-kmsv', 'x-tt-pba-encode', 'sdk-version', 'passport-sdk-version', 'oec-cs-si-a', 'oec-cs-sdk-version',
                 'oec-vc-sdk-version', 'x-vc-bdturing-sdk-version', 'x-tt-request-tag', 'rpc-persist-pyxis-policy-v-tnc',
                 'x-ss-dp', 'x-tt-store-region', 'x-tt-store-region-src')},
-                {'x-bd-kmsv': '0', 'x-tt-pba-encode': '4020', 'sdk-version': '2', 'passport-sdk-version': '1',
+                {'x-bd-kmsv': '0', 'x-tt-pba-encode': '4040', 'sdk-version': '2', 'passport-sdk-version': '1',
                  'oec-cs-si-a': '2', 'oec-cs-sdk-version': 'v10.03.08-ov-android_V37', 'oec-vc-sdk-version': '3.2.4.i18n',
                  'x-vc-bdturing-sdk-version': '2.4.4.i18n', 'x-tt-request-tag': 'n=0;nr=011;bg=0;rs=112;s=-1;p=0',
                  'rpc-persist-pyxis-policy-v-tnc': '1', 'x-ss-dp': '1233', 'x-tt-store-region': 'tn',

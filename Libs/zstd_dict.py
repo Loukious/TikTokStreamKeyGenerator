@@ -121,7 +121,7 @@ def ensure(stream):
     if checked:
         return cached
     try:
-        from Libs.client_profiles import android_param_order
+        from Libs.client_profiles import android_cdn_headers, android_param_order
         from Libs.domain_routing import resolve_host
         record = stream.client.record
         common = stream.client.mobile_params(device_id=record.get('device_id', ''), install_id=record.get('install_id', ''))
@@ -139,9 +139,9 @@ def ensure(stream):
         if package and package['version'] != (cached.package_version if cached else None):
             data = None
             for url in package['urls']:
-                download = stream.s.get(url, headers={'User-Agent': stream.client.android_user_agent(),
-                                                      'Accept-Encoding': 'gzip, deflate, br'},
-                                        timeout=30, allow_redirects=False)
+                download = stream.s.get(url, headers=android_cdn_headers(
+                    device_id=record.get('device_id', ''), user_agent=stream.client.android_user_agent()),
+                    timeout=30, allow_redirects=False)
                 if download.status_code == 200 and len(download.content) <= MAX_PACKAGE_BYTES:
                     data = download.content
                     break

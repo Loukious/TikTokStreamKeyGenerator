@@ -33,6 +33,37 @@ def android_query(params):
                     for key, value in pairs if value is not None)
 
 
+# x-tt-pba-encode: the app's PNS privacy flags as 4 hex digits: logged in (bits 15-14), guest mode (13-12),
+# no consent (11-10), time in the background (9-7, 0 in the foreground), personalized-ads state (6-5).
+# TikTok 48.3.3 in the foreground, logged in, sends 4040 on API, Gecko, CDN and socket requests.
+ANDROID_PBA_ENCODE = '4040'
+
+
+def android_cdn_headers(*, device_id, user_agent, aid='1233'):
+    """What TTNet sends with a GET to a host outside the app's cookie hosts (a CDN), in its order: no
+    Cookie, no TokenFactory headers and no X-SS-REQ-TICKET; the request tag without rs=, which TTNet's
+    native side ends with s=-1;p=0."""
+    from Libs.domain_routing import ttnet_trace_id
+    release = client_versions.android_release()
+    headers = {
+        'x-bd-kmsv': '0',
+        'x-tt-pba-encode': ANDROID_PBA_ENCODE,
+        'oec-cs-si-a': '2',
+        'oec-cs-sdk-version': release.get('oec_cs_sdk_version') or client_versions.BUILTIN_ANDROID['oec_cs_sdk_version'],
+        'oec-vc-sdk-version': release.get('oec_vc_sdk_version') or client_versions.BUILTIN_ANDROID['oec_vc_sdk_version'],
+        'x-vc-bdturing-sdk-version': (release.get('bdturing_sdk_version')
+                                      or client_versions.BUILTIN_ANDROID['bdturing_sdk_version']),
+        'x-tt-request-tag': 'n=0;nr=011;bg=0;s=-1;p=0',
+        'rpc-persist-pyxis-policy-v-tnc': '1',
+    }
+    trace = ttnet_trace_id(device_id, aid)
+    if trace:
+        headers['x-tt-trace-id'] = trace
+    headers['User-Agent'] = user_agent
+    headers['Accept-Encoding'] = 'gzip, deflate, br'
+    return headers
+
+
 def android_request_headers(*, aid, device_id, user_agent, cookie='', content_type=None, extra=None,
                             store_region='', store_region_src='', ticket_ms=None, stub=None, signatures=None,
                             passport=None):
@@ -51,7 +82,7 @@ def android_request_headers(*, aid, device_id, user_agent, cookie='', content_ty
     headers.update({
         'x-bd-kmsv': '0',
         'X-SS-REQ-TICKET': str(ticket_ms or int(time.time() * 1000)),
-        'x-tt-pba-encode': '4020',
+        'x-tt-pba-encode': ANDROID_PBA_ENCODE,
     })
     headers.update(dict(passport) if passport is not None else {'sdk-version': '2', 'passport-sdk-version': '1'})
     headers.update({

@@ -475,6 +475,16 @@ class SignerTests(unittest.TestCase):
 
 
 class ZstdDictionaryTests(unittest.TestCase):
+    def test_cdn_download_carries_ttnets_headers_for_other_hosts(self):
+        from Libs.client_profiles import android_cdn_headers
+        headers = android_cdn_headers(device_id='7100000000000000003', user_agent='ua')
+        self.assertEqual(list(headers), ['x-bd-kmsv', 'x-tt-pba-encode', 'oec-cs-si-a', 'oec-cs-sdk-version',
+                                         'oec-vc-sdk-version', 'x-vc-bdturing-sdk-version', 'x-tt-request-tag',
+                                         'rpc-persist-pyxis-policy-v-tnc', 'x-tt-trace-id', 'User-Agent', 'Accept-Encoding'])
+        self.assertEqual((headers['x-tt-pba-encode'], headers['x-tt-request-tag'], headers['Accept-Encoding']),
+                         ('4040', 'n=0;nr=011;bg=0;s=-1;p=0', 'gzip, deflate, br'))
+        self.assertTrue(headers['x-tt-trace-id'].endswith('-01'))
+
     def test_gecko_check_body_matches_the_apps(self):
         from Libs import zstd_dict
         record = {'aid': '1233', 'device_id': '7100000000000000009',
