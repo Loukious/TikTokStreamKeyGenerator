@@ -288,7 +288,9 @@ anchor's status every 30 seconds. While the socket is down, the status reports g
 to `/webcast/room/uplink/` instead. The HTTP anchor ping is only sent when the
 LIVE starts and ends. The handshake and every frame carry an `X-Cylons` signature
 from the RapidAPI signer: heartbeats and status reports are signed a minute ahead
-in one request, and acknowledgements as they are sent.
+in one request, and acknowledgements as they are sent. Room messages are compressed with
+TikTok's zstd dictionary, which the app fetches through Gecko as TikTok does (`Libs/zstd_dict.py`) and
+keeps in its data folder; until it has the dictionary, the socket asks for gzip, as TikTok does.
 
 Use **LIVE Campaigns** in the account panel to load the Campaign Center cards for
 the selected PC or Android account. The dialog shows titles, activity IDs, states,

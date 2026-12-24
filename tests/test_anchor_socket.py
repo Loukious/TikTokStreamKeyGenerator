@@ -3,6 +3,7 @@
 Sizes and orders come from the app's own frames on a real LIVE (structure only, no IDs kept).
 """
 import base64
+import json
 import contextlib
 import gzip
 import hashlib
@@ -50,17 +51,25 @@ class AnchorSocketWireTests(unittest.TestCase):
         self.assertEqual(gzip_params['compress'], 'gzip')
         self.assertNotIn('zstd_dict_version', gzip_params)
 
-    def test_handshake_headers_in_ttnet_order(self):
-        headers = room.handshake_headers(host=room.SOCKET_HOST, user_agent='ua', cookie='sessionid=x', trace_id='t',
-                                         reconnects=1, last_error=-7, cylons='C')
+    def test_handshake_headers_in_the_apps_wire_order(self):
+        headers = room.handshake_headers(user_agent='ua', webcast_sdk_version='4740', ttnet_version='4.2.243.68-tiktok',
+                                         tnc_abtest='12345678,23456789', tnc_etag='e', cookie='sessionid=x',
+                                         trace_id='t', reconnects=1, last_error=-7, cylons='C')
         self.assertEqual([key for key, _ in headers], [
-            'x-support-ack', 'passport-sdk-version', 'sdk-version', 'x-accept-ack', 'x-bd-kmsv', 'x-tt-request-tag',
-            'Upgrade', 'Connection', 'Origin', 'Sec-WebSocket-Version', 'rpc-persist-pyxis-policy-v-tnc', 'X-SS-DP',
-            'x-tt-trace-id', 'Cookie', 'User-Agent', 'Accept-Encoding', 'x-tt-pba-encode', 'X-Cylons'])
+            'Connection', 'Pragma', 'Cache-Control', 'x-support-ack', 'x-tt-abtest', 'x-tt-ext-info',
+            'fallback_timeout_mills', 'sdk-version', 'x-bd-kmsv', 'x-tt-request-tag', 'Upgrade', 'Origin',
+            'Sec-WebSocket-Version', 'rpc-persist-pyxis-policy-v-tnc', 'X-SS-DP', 'x-tt-trace-id', 'Cookie', 'User-Agent',
+            'Accept-Encoding', 'x-tt-pba-encode', 'X-Cylons'])
         values = dict(headers)
         self.assertEqual(values['x-tt-request-tag'], 'wsr-cnt=1;wsr-nerr=-7;s=-1;p=0')
         self.assertEqual(values['Origin'], 'wss://webcast-ws.tiktokv.com')
-        self.assertEqual(values['x-tt-pba-encode'], '41C0')
+        self.assertEqual(values['x-tt-pba-encode'], '4040')
+        self.assertEqual(values['sdk-version'], '4740')
+        self.assertEqual(values['fallback_timeout_mills'], '1000')
+        self.assertEqual(values['x-tt-abtest'], '12345678,23456789')
+        self.assertEqual(values['x-tt-ext-info'], 'etag=e;net_type=2;version=4.2.243.68-tiktok')
+        self.assertNotIn('x-tt-abtest', dict(room.handshake_headers(user_agent='ua', webcast_sdk_version='4740',
+                                                                     ttnet_version='v')))
 
     def test_frames_match_the_apps_sizes(self):
         hb = lambda headers: room.encode_frame(seqid=1, logid=1, service=1, headers=headers, encoding='pb',
@@ -99,6 +108,12 @@ class AnchorSocketWireTests(unittest.TestCase):
         self.assertEqual((decoded[3], decoded[28], decoded[34]), ([2], [0], [b'1798100000123']))
         self.assertNotIn(16, decoded)      # bare messages omit the strings
 
+    def test_acks_of_logids_above_2_63_take_the_native_counter(self):
+        self.assertEqual(room.ack_seqid(555), 555)
+        first, second = room.ack_seqid(1 << 63), room.ack_seqid((1 << 64) - 1)
+        self.assertEqual(second, first + 1)
+        self.assertLess(first, 1 << 32)
+
     def test_downlink_decodes_gzip_responses(self):
         response = (room._string(2, 'cursor') + room._uint(3, 1000) + room._string(5, 'ext') + room._uint(8, 15)
                     + room._uint(9, 1))
@@ -113,6 +128,10 @@ class AnchorSocketWireTests(unittest.TestCase):
 class FakeSocket:
     def __init__(self, clock, incoming):
         self.clock, self.incoming, self.sent = clock, list(incoming), []
+        self.ping_interval, self.pings = 23, []
+
+    def ping(self):
+        self.pings.append(self.clock.now)
 
     def __enter__(self):
         return self
@@ -170,6 +189,15 @@ def frame_headers(data):
 
 
 class AnchorSocketSessionTests(unittest.TestCase):
+    dictionary = None
+
+    def test_socket_asks_for_zstd_dict_once_the_dictionary_is_cached(self):
+        self.dictionary = type('Dict', (), {'version': '250330', 'decompress': lambda self, data, limit: data})()
+        _, _, _, handshakes = self.run_socket([], end=5)
+        query = handshakes[0][0].split('?', 1)[1]
+        self.assertIn('compress=zstd_dict', query)
+        self.assertIn('zstd_dict_version=250330', query)
+
     def run_socket(self, incoming, end, connector=None):
         self.batches = []
         clock = Clock(1_798_100_000.0, 1_798_100_000.0 + end)
@@ -192,8 +220,12 @@ class AnchorSocketSessionTests(unittest.TestCase):
                                        clock.now > clock.end and socket._stop.set()),
                                    rng=__import__('random').Random(3))
         clock.owner = socket
+        socket.host = room.SOCKET_HOST
+        socket.dictionary_source = lambda stream: self.dictionary
         socket.next_status_at = clock.now + room.STATUS_INTERVAL_SECONDS
-        socket._run()
+        from unittest.mock import patch
+        with patch('Libs.domain_routing.tnc_state', return_value={'etag': 'E', 'abtest': '12345678'}):
+            socket._run()
         return ws, stream, signed, handshakes
 
     def test_session_enters_heartbeats_acks_and_reports_status(self):
@@ -204,6 +236,9 @@ class AnchorSocketSessionTests(unittest.TestCase):
         url, headers = handshakes[0]
         self.assertTrue(url.startswith('wss://webcast-ws.tiktokv.com/webcast/im/ws_proxy/?'))
         self.assertEqual(headers[-1], ('X-Cylons', 'Chandshake'))
+        self.assertEqual(dict(headers)['x-tt-abtest'], '12345678')
+        self.assertTrue(dict(headers)['x-tt-ext-info'].startswith('etag=E;net_type=2;version='))
+        self.assertEqual([round(b - a) for a, b in zip(ws.pings, ws.pings[1:])], [23, 23])   # Handshake-Options
         self.assertEqual(signed[0]['url'], url)
         kinds = [fields(data)[7][0].decode() for _, data in ws.sent]
         self.assertEqual(kinds[:2], ['im_enter_room', 'hb'])
@@ -215,6 +250,7 @@ class AnchorSocketSessionTests(unittest.TestCase):
         ack = next(data for _, data in ws.sent if fields(data)[7][0] == b'ack')
         self.assertEqual((fields(ack)[1][0], fields(ack)[2][0], fields(ack)[8][0]), (555, 555, b'ext'))
         self.assertEqual([k for k, _ in frame_headers(ack)], ['queue_length', 'client_handle_ms', 'X-Cylons'])
+        self.assertLess(int(dict(frame_headers(ack))['client_handle_ms']), 50)   # local handling, not signing
         hb_times = [at for at, data in ws.sent if fields(data)[7][0] == b'hb']
         self.assertEqual([round(b - a) for a, b in zip(hb_times[1:], hb_times[2:])][:2], [15, 15])
         status = [data for _, data in ws.sent if fields(data)[3][0] == room.SERVICE_STATUS]
@@ -249,7 +285,7 @@ class AnchorSocketSessionTests(unittest.TestCase):
 
 
 class HandshakeOrderTests(unittest.TestCase):
-    def test_connect_sends_the_apps_header_order(self):
+    def test_connect_sends_the_apps_header_order_and_reads_the_ping_interval(self):
         server = socket.socket()
         server.bind(('127.0.0.1', 0))
         server.listen(1)
@@ -266,24 +302,33 @@ class HandshakeOrderTests(unittest.TestCase):
                            if line.lower().startswith('sec-websocket-key:'))
                 accept = base64.b64encode(hashlib.sha1((key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode())
                                           .digest()).decode()
-                conn.sendall(f'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
-                             f'Sec-WebSocket-Accept: {accept}\r\n\r\n'.encode())
-                conn.recv(1)
+                conn.sendall(f'HTTP/1.1 101 Switching Protocols\r\nHandshake-Msg: OK\r\nHandshake-Options: ping-interval=23\r\n'
+                             f'Handshake-Status: 0\r\nSec-Websocket-Protocol: pbbp2\r\nUpgrade: websocket\r\n'
+                             f'Connection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n'.encode())
+                conn.sendall(b'\x82\x03abc')                 # one server message
+                frame = b''
+                while len(frame) < 2 + 4 + 2:
+                    frame += conn.recv(64)
+                mask = frame[2:6]
+                received['client'] = (frame[0], bytes(b ^ mask[i % 4] for i, b in enumerate(frame[6:8])))
         thread = threading.Thread(target=serve, daemon=True)
         thread.start()
         port = server.getsockname()[1]
-        headers = room.handshake_headers(host=f'127.0.0.1:{port}', user_agent='ua', cylons='C')
-        with contextlib.closing(room.connect_socket(f'ws://127.0.0.1:{port}/webcast/im/ws_proxy/?a=1', headers)):
-            pass
-        thread.join(2)
+        headers = room.handshake_headers(user_agent='ua', webcast_sdk_version='4740', ttnet_version='v', cylons='C')
+        with room.connect_socket(f'ws://127.0.0.1:{port}/webcast/im/ws_proxy/?a=1', headers) as ws:
+            self.assertEqual(ws.ping_interval, 23)
+            self.assertEqual(ws.recv(2), b'abc')
+            ws.send(b'hi')
+        thread.join(3)
         server.close()
-        names = [line.split(':', 1)[0] for line in received['request'].split('\r\n')[1:] if ':' in line]
-        self.assertEqual(names, ['Host'] + [k for k, _ in headers] + ['Sec-WebSocket-Key', 'Sec-WebSocket-Extensions'])
+        lines = received['request'].split('\r\n')
+        self.assertEqual(lines[0], 'GET /webcast/im/ws_proxy/?a=1 HTTP/1.1')
+        names = [line.split(':', 1)[0] for line in lines[1:] if ':' in line]
+        self.assertEqual(names, ['Host'] + [k for k, _ in headers] +
+                         ['Sec-WebSocket-Key', 'Sec-WebSocket-Extensions', 'Sec-WebSocket-Protocol'])
         self.assertIn('Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits', received['request'])
-
-
-if __name__ == '__main__':
-    unittest.main()
+        self.assertIn('Sec-WebSocket-Protocol: pbbp2', received['request'])
+        self.assertEqual(received['client'], (0x82, b'hi'))
 
 
 class AnchorSocketWindowTests(unittest.TestCase):
@@ -418,3 +463,52 @@ class SignerTests(unittest.TestCase):
         self.assertEqual(calls[0][1]['items'][1]['body_base64'], 'CAE=')
         self.assertEqual(result, [{'id': 'handshake', 'timestamp': 5, 'x-cylons': 'Xhandshake'},
                                   {'id': 'hb1', 'timestamp': 6, 'x-cylons': 'Xhb1'}])
+
+
+class ZstdDictionaryTests(unittest.TestCase):
+    def test_gecko_check_body_matches_the_apps(self):
+        from Libs import zstd_dict
+        record = {'aid': '1233', 'device_id': '7100000000000000009',
+                  'fingerprint': {'model': 'Pixel 8', 'os_version': '16', 'region': 'us'}}
+        body = json.loads(zstd_dict.check_body(record))
+        self.assertEqual(list(body), ['common', 'custom', 'deployments', 'local', 'req_meta'])
+        self.assertEqual(list(body['common']), ['aid', 'app_name', 'app_version', 'device_id', 'device_model',
+                                                'device_platform', 'os', 'os_version', 'region', 'sdk_version'])
+        self.assertEqual((body['common']['region'], body['common']['app_name'], body['common']['os']), ('US', 'TikTok', 0))
+        key = zstd_dict.ACCESS_KEY
+        self.assertEqual(body['deployments'], {key: {'group_name': [], 'target_channels': [{'c': zstd_dict.CHANNEL}]}})
+        self.assertEqual(body['local'], {})
+        self.assertEqual(body['req_meta'], {'req_type': 1, 'sync_task_id': 0})
+        later = json.loads(zstd_dict.check_body(record, local_version=475584401))
+        self.assertEqual(later['local'], {key: {zstd_dict.CHANNEL: {'l_v': 475584401}}})
+
+    def test_package_is_verified_and_unpacked(self):
+        import hashlib, io, zipfile, zstandard
+        from Libs import zstd_dict
+        samples = [json.dumps({'m': i, 'text': 'room message %d' % (i % 7)}).encode() * 3 for i in range(400)]
+        model = zstandard.train_dictionary(2048, samples).as_bytes()
+        conf = json.dumps({'zstd_dict_version': 250330, 'zstd_dict_md5': hashlib.md5(model).hexdigest()}).encode()
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, 'w') as archive:
+            archive.writestr(f'{zstd_dict.CHANNEL}/zstd_dict_model.zstd', model)
+            archive.writestr(f'{zstd_dict.CHANNEL}/zstd_dict_model_conf.json', conf)
+        raw = buffer.getvalue()
+        packed = zstandard.ZstdCompressor().compress(raw)
+        reply = {'status': 0, 'message': 'success', 'data': {'packages': [{
+            'access_key': zstd_dict.ACCESS_KEY, 'channel': zstd_dict.CHANNEL, 'package_version': 475584401, 'is_zstd': 1,
+            'content': {'package': {'obj_path': '/obj/x/y_zstd', 'domains': ['cdn.example'], 'md5': hashlib.md5(packed).hexdigest(),
+                                    'decompress_md5': hashlib.md5(raw).hexdigest()}}}]}}
+        package = zstd_dict.package_from_reply(reply)
+        self.assertEqual(package['urls'], ['https://cdn.example/obj/x/y_zstd'])
+        found, version, _ = zstd_dict.unpack(package, packed)
+        self.assertEqual((found, version), (model, 250330))
+        with self.assertRaises(ValueError):
+            zstd_dict.unpack(package, packed + b'x')
+        dictionary = zstd_dict.ZstdDictionary(version, found, 475584401)
+        response = room._string(5, 'ext') + room._uint(9, 1)
+        compressed = zstandard.ZstdCompressor(dict_data=zstandard.ZstdCompressionDict(found)).compress(response)
+        frame = room.encode_frame(seqid=6, logid=1, service=8888, method=8, headers=[('compress_type', 'zstd_dict')],
+                                  encoding='pb', payload_type='msg', payload=compressed)
+        downlink = room.decode_downlink(frame, dictionary)
+        self.assertEqual((downlink.internal_ext, downlink.need_ack), ('ext', True))
+        self.assertIsNone(zstd_dict.package_from_reply({'status': 0, 'data': {'packages': []}}))

@@ -283,6 +283,11 @@ def _fetch_strategy_maps(session, timeout):
             response.raise_for_status()
             strategy_maps = _extract_strategy_maps(response.json())
             if strategy_maps:
+                if getattr(session, '_tiktok_tnc_params', None) is not None:
+                    # TTNet keeps TNC's etag and A/B-test list (x-ss-etag, x-tt-tnc-abtest) and sends
+                    # them on its websocket handshakes (x-tt-ext-info, x-tt-abtest).
+                    session._tiktok_tnc_state = {'etag': response.headers.get('x-ss-etag', '') or '',
+                                                 'abtest': response.headers.get('x-tt-tnc-abtest', '') or ''}
                 return strategy_maps
         except Exception:
             continue
@@ -322,6 +327,15 @@ def _get_strategy_maps(session, timeout=12):
         while len(_DISPATCH_CACHE) > 128:
             _DISPATCH_CACHE.popitem(last=False)
     return maps
+
+
+def tnc_state(session, timeout=12):
+    """The Android TNC reply's etag and A/B-test list, fetching TNC first if this session has none."""
+    if getattr(session, '_tiktok_tnc_state', None) is None:
+        maps = _fetch_strategy_maps(session, timeout)
+        if maps and getattr(session, '_tiktok_tnc_params', None) is not None:
+            session._tiktok_dispatch_cache = {'fetched_at': time.time(), 'strategy_maps': maps}
+    return dict(getattr(session, '_tiktok_tnc_state', None) or {'etag': '', 'abtest': ''})
 
 
 def _session_cookie_value(session, name):

@@ -9,8 +9,8 @@ messages to /webcast/room/uplink/ instead.
 
 The handshake and every uplink frame carry X-Cylons from the signing API: the
 handshake signs its URL, a frame its payload (appended as the frame's last
-header). The app asks for zstd_dict compression only once its dictionary has
-downloaded and gzip until then; this client asks for gzip.
+header). The app asks for zstd_dict compression once its Gecko dictionary has
+downloaded and gzip until then; so does this client (Libs.zstd_dict).
 """
 from dataclasses import dataclass, field
 import base64
@@ -35,8 +35,23 @@ METHOD = 1
 FRONTIER_APP_KEY = 'e1bd35ec9db7b8d846de66ed140b1ad9'   # fpid 9 (TikTok)
 FRONTIER_FPID = '9'
 LIVE_ID = '12'
+# Acks repeat the message's logid as seqid. Logids of 2^63 and above are negative as the app's Java
+# long, and TTNet then numbers the frame from its own process-wide uplink counter instead.
+_NATIVE_SEQ = __import__('itertools').count(1)
+_NATIVE_SEQ_LOCK = threading.Lock()
+
+
+def ack_seqid(logid):
+    if logid < 1 << 63:
+        return logid
+    with _NATIVE_SEQ_LOCK:
+        return next(_NATIVE_SEQ)
+
+
 STATUS_INTERVAL_SECONDS = 30
 MIN_HEARTBEAT_SECONDS = 10
+# LiveMessagePrivateProtocolSetting's default fallback timeout, sent as a handshake header.
+FALLBACK_TIMEOUT_MILLIS = 1000
 
 # The common webcast parameters the room socket carries (the app's 48.3.3 set: with cdid and
 # openudid, without ssmix), then room_id, rid, aid, identity, live_id, sup_ws_ds_opt, sid and
@@ -87,21 +102,33 @@ def request_tag(reconnects, last_error):
     return f'wsr-cnt={int(reconnects)};wsr-nerr={int(last_error)};s=-1;p=0'
 
 
-def handshake_headers(*, host, user_agent, cookie='', trace_id='', reconnects=0, last_error=0, cylons=''):
-    """The handshake headers in TTNet's order (Host and Sec-WebSocket-Key are added around them).
+def ext_info(etag, ttnet_version, net_type=2):
+    """TTNet's x-tt-ext-info: the TNC config's etag, Chromium's connection type (2 = Wi-Fi), TTNet's version."""
+    return f'etag={etag};net_type={int(net_type)};version={ttnet_version}'
 
-    The logged-in app also sends x-tt-abtest, x-tt-ext-info and X-Tt-Token from its own state;
-    a cookie-only session has none of them.
+
+def handshake_headers(*, user_agent, webcast_sdk_version, ttnet_version, tnc_abtest='', tnc_etag='', cookie='',
+                      trace_id='', reconnects=0, last_error=0, cylons=''):
+    """The room socket's handshake headers in the order TikTok 48.3.3 sends them (Host goes first;
+    Sec-WebSocket-Key, the permessage-deflate offer and the pbbp2 subprotocol go last).
+
+    x-tt-abtest and x-tt-ext-info come from TTNet's TNC exchange. The logged-in app also sends
+    X-Tt-Token, its passport token; a cookie-only session has none.
     """
-    headers = [('x-support-ack', '1'), ('passport-sdk-version', '1'), ('sdk-version', '2'), ('x-accept-ack', '1'),
-               ('x-bd-kmsv', '0'), ('x-tt-request-tag', request_tag(reconnects, last_error)),
-               ('Upgrade', 'websocket'), ('Connection', 'Upgrade'), ('Origin', f'wss://{host}'),
-               ('Sec-WebSocket-Version', '13'), ('rpc-persist-pyxis-policy-v-tnc', '1'), ('X-SS-DP', '1233')]
+    headers = [('Connection', 'Upgrade'), ('Pragma', 'no-cache'), ('Cache-Control', 'no-cache'), ('x-support-ack', '1')]
+    if tnc_abtest:
+        headers.append(('x-tt-abtest', tnc_abtest))
+    if tnc_etag:
+        headers.append(('x-tt-ext-info', ext_info(tnc_etag, ttnet_version)))
+    headers += [('fallback_timeout_mills', str(FALLBACK_TIMEOUT_MILLIS)), ('sdk-version', str(webcast_sdk_version)),
+                ('x-bd-kmsv', '0'), ('x-tt-request-tag', request_tag(reconnects, last_error)), ('Upgrade', 'websocket'),
+                ('Origin', f'wss://{SOCKET_HOST}'), ('Sec-WebSocket-Version', '13'),
+                ('rpc-persist-pyxis-policy-v-tnc', '1'), ('X-SS-DP', '1233')]
     if trace_id:
         headers.append(('x-tt-trace-id', trace_id))
     if cookie:
         headers.append(('Cookie', cookie))
-    headers += [('User-Agent', user_agent), ('Accept-Encoding', 'gzip, deflate, br'), ('x-tt-pba-encode', '41C0')]
+    headers += [('User-Agent', user_agent), ('Accept-Encoding', 'gzip, deflate, br'), ('x-tt-pba-encode', '4040')]
     if cylons:
         headers.append(('X-Cylons', cylons))
     return headers
@@ -237,7 +264,7 @@ class Downlink:
     need_ack: bool = False
 
 
-def decode_downlink(data):
+def decode_downlink(data, dictionary=None):
     frame = fields(data)
     def integer(number):
         value = frame.get(number, [0])[-1]
@@ -259,8 +286,13 @@ def decode_downlink(data):
                     body = zipped.read(MAX_PACKET_BYTES + 1)
             except (OSError, EOFError) as exc:
                 raise ChatProtocolError('Invalid compressed room payload') from exc
+        elif result.headers.get('compress_type') == 'zstd_dict' and dictionary is not None:
+            try:
+                body = dictionary.decompress(body, MAX_PACKET_BYTES)
+            except Exception as exc:
+                raise ChatProtocolError('Invalid compressed room payload') from exc
         elif result.headers.get('compress_type') not in (None, '', 'none'):
-            return result   # zstd_dict needs the app's dictionary; not requested by this client
+            return result
         response = fields(body)
         result.cursor = text(2, response)
         result.internal_ext = text(5, response)
@@ -279,6 +311,9 @@ def _net_error(exc):
     if isinstance(exc, ConnectionResetError):
         return -101
     name = type(exc).__name__
+    code = getattr(exc, 'code', None)
+    if name == 'CurlError' and code is not None:
+        return {28: -7, 6: -105, 7: -102, 35: -107, 56: -101}.get(int(code), -2)
     if name.startswith('ConnectionClosed'):
         return 1006
     if name == 'gaierror':
@@ -286,34 +321,263 @@ def _net_error(exc):
     return -2
 
 
+class ConnectionClosedError(ConnectionError):
+    """The room socket closed (reported to TTNet's request tag as 1006)."""
+
+
+_RAW_CURL = None
+
+
+def _raw_curl():
+    """curl_easy_send/curl_easy_recv from curl_cffi's libcurl, which its Python API does not expose.
+
+    Windows wheels ship libcurl-impersonate as curl_cffi.libs/*.dll; elsewhere it is linked into the
+    extension module. Both are the library curl_cffi's handles belong to.
+    """
+    global _RAW_CURL
+    if _RAW_CURL is None:
+        import glob
+        import os
+        import cffi
+        import curl_cffi
+        from curl_cffi import _wrapper
+        ffi = cffi.FFI()
+        ffi.cdef('int curl_easy_send(void *, const void *, size_t, size_t *);'
+                 'int curl_easy_recv(void *, void *, size_t, size_t *);')
+        base = os.path.dirname(os.path.abspath(curl_cffi.__file__))
+        for path in sorted(glob.glob(os.path.join(base, os.pardir, 'curl_cffi.libs', 'libcurl*.dll'))) + [_wrapper.__file__]:
+            try:
+                lib = ffi.dlopen(path)
+                lib.curl_easy_send, lib.curl_easy_recv
+            except (OSError, AttributeError):
+                continue
+            _RAW_CURL = (ffi, lib, _wrapper.ffi)
+            break
+        else:
+            raise RuntimeError('libcurl send/recv are unavailable')
+    return _RAW_CURL
+
+
+class CurlWebSocket:
+    """The room socket over curl_cffi (the TLS the app's Android HTTP requests use here), writing the
+    app's handshake bytes itself: libcurl's own WebSocket mode reorders and merges Connection.
+    Frames follow RFC 6455, with permessage-deflate if the server accepts the app's offer.
+    """
+    CURLE_AGAIN = 81
+
+    def __init__(self, url, headers, *, timeout=10, impersonate='chrome'):
+        import select
+        from urllib.parse import urlsplit
+        from curl_cffi import Curl, CurlInfo, CurlOpt
+        self._select = select.select
+        self._ffi, self._lib, wrapper_ffi = _raw_curl()
+        parts = urlsplit(url)
+        if parts.scheme == 'wss':
+            scheme = 'https'
+        elif parts.scheme == 'ws' and parts.hostname == '127.0.0.1':
+            scheme = 'http'           # loopback fixtures
+        else:
+            raise ValueError('room socket URL must be wss://')
+        self._curl = Curl()
+        self._curl.impersonate(impersonate, default_headers=False)
+        self._curl.setopt(CurlOpt.URL, f'{scheme}://{parts.netloc}{parts.path or "/"}'.encode())
+        self._curl.setopt(CurlOpt.CONNECT_ONLY, 1)
+        self._curl.setopt(CurlOpt.HTTP_VERSION, 2)           # CURL_HTTP_VERSION_1_1: ALPN http/1.1, as for a websocket
+        self._curl.setopt(CurlOpt.CONNECTTIMEOUT_MS, int(timeout * 1000))
+        self._curl.perform()
+        self._handle = self._ffi.cast('void *', int(wrapper_ffi.cast('uintptr_t', self._curl._curl)))
+        self._socket = self._curl.getinfo(CurlInfo.ACTIVESOCKET)
+        self._input = bytearray()
+        self._fragments, self._fragment_type, self._fragment_compressed = bytearray(), 0, False
+        self.ping_interval = 0
+        self._deflate = self._inflate = None
+        self._client_reset = self._server_reset = False
+        key = base64.b64encode(random.SystemRandom().randbytes(16)).decode()
+        target = (parts.path or '/') + (f'?{parts.query}' if parts.query else '')
+        request = [f'GET {target} HTTP/1.1', f'Host: {parts.netloc}'] + [f'{k}: {v}' for k, v in headers] + [
+            f'Sec-WebSocket-Key: {key}', 'Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits',
+            'Sec-WebSocket-Protocol: pbbp2']
+        self._write(('\r\n'.join(request) + '\r\n\r\n').encode())
+        deadline = time.monotonic() + timeout
+        while b'\r\n\r\n' not in self._input:
+            if len(self._input) > 16384 or not self._fill(deadline - time.monotonic()):
+                self.close_socket()
+                raise TimeoutError('room socket handshake timed out')
+        end = self._input.index(b'\r\n\r\n')
+        self._accept(bytes(self._input[:end]).decode('latin-1'), key)
+        del self._input[:end + 4]
+
+    def _accept(self, response, key):
+        lines = response.split('\r\n')
+        if not lines[0].startswith('HTTP/1.1 101'):
+            self.close_socket()
+            raise ChatProtocolError('Room socket upgrade was refused')
+        expected = base64.b64encode(hashlib.sha1((key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest()).decode()
+        headers = {}
+        for line in lines[1:]:
+            name, _, value = line.partition(':')
+            headers.setdefault(name.strip().lower(), value.strip())
+        if (headers.get('upgrade', '').lower() != 'websocket' or headers.get('sec-websocket-accept') != expected
+                or 'upgrade' not in [token.strip() for token in headers.get('connection', '').lower().split(',')]):
+            self.close_socket()
+            raise ChatProtocolError('Room socket upgrade was invalid')
+        for option in headers.get('handshake-options', '').split(';'):
+            name, _, value = option.partition('=')
+            if name.strip() == 'ping-interval' and value.strip().isdigit():
+                self.ping_interval = int(value)
+        extension = headers.get('sec-websocket-extensions', '')
+        if extension:
+            params = [p.strip().lower() for p in extension.split(';')]
+            if params[0] != 'permessage-deflate':
+                self.close_socket()
+                raise ChatProtocolError('Room socket extension was not offered')
+            bits = 15
+            for param in params[1:]:
+                if param == 'client_no_context_takeover':
+                    self._client_reset = True
+                elif param == 'server_no_context_takeover':
+                    self._server_reset = True
+                elif param.startswith('client_max_window_bits') and '=' in param:
+                    bits = max(9, min(15, int(param.split('=', 1)[1])))
+            self._bits = bits
+            self._deflate = __import__('zlib').compressobj(-1, 8, -bits)
+            self._inflate = __import__('zlib').decompressobj(-15)
+
+    def _write(self, data):
+        view, sent = memoryview(data), self._ffi.new('size_t *')
+        deadline = time.monotonic() + 5
+        while view:
+            code = self._lib.curl_easy_send(self._handle, self._ffi.from_buffer(view), len(view), sent)
+            if code == self.CURLE_AGAIN:
+                if time.monotonic() > deadline:
+                    raise TimeoutError('room socket send timed out')
+                self._select([], [self._socket], [], 0.05)
+                continue
+            if code != 0 or not sent[0]:
+                raise ConnectionClosedError('room socket send failed')
+            view = view[sent[0]:]
+
+    def _fill(self, timeout):
+        buffer, read = self._ffi.new('char[16384]'), self._ffi.new('size_t *')
+        code = self._lib.curl_easy_recv(self._handle, buffer, 16384, read)
+        if code == self.CURLE_AGAIN:
+            if timeout <= 0:
+                return False
+            self._select([self._socket], [], [], min(timeout, 1.0))
+            code = self._lib.curl_easy_recv(self._handle, buffer, 16384, read)
+            if code == self.CURLE_AGAIN:
+                return False
+        if code != 0 or not read[0]:
+            raise ConnectionClosedError('room socket closed')
+        self._input += self._ffi.buffer(buffer, read[0])
+        if len(self._input) > MAX_PACKET_BYTES + 16384:
+            raise ChatProtocolError('Room socket frame is too large')
+        return True
+
+    def _frame(self, opcode, payload, compressed=False):
+        header = bytearray([0x80 | (0x40 if compressed else 0) | opcode])
+        size = len(payload)
+        if size < 126:
+            header.append(0x80 | size)
+        elif size < 65536:
+            header += bytes([0x80 | 126]) + struct.pack('>H', size)
+        else:
+            header += bytes([0x80 | 127]) + struct.pack('>Q', size)
+        mask = random.SystemRandom().randbytes(4)
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        self._write(bytes(header) + mask + masked)
+
+    def send(self, message):
+        if self._deflate is None:
+            return self._frame(2, message)
+        import zlib
+        data = self._deflate.compress(message) + self._deflate.flush(zlib.Z_SYNC_FLUSH)
+        if data.endswith(b'\x00\x00\xff\xff'):
+            data = data[:-4]
+        if self._client_reset:
+            self._deflate = zlib.compressobj(-1, 8, -self._bits)
+        self._frame(2, data, compressed=True)
+
+    def ping(self, payload=b''):
+        self._frame(9, payload)
+
+    def _parse(self):
+        """One complete data message from the buffer, or None."""
+        while len(self._input) >= 2:
+            first, second = self._input[0], self._input[1]
+            if first & 0x30 or second & 0x80:
+                raise ChatProtocolError('Invalid room socket frame')
+            size, offset = second & 0x7f, 2
+            if size == 126:
+                if len(self._input) < 4:
+                    return None
+                size, offset = struct.unpack('>H', self._input[2:4])[0], 4
+            elif size == 127:
+                if len(self._input) < 10:
+                    return None
+                size, offset = struct.unpack('>Q', self._input[2:10])[0], 10
+            if size > MAX_PACKET_BYTES:
+                raise ChatProtocolError('Room socket frame is too large')
+            if len(self._input) < offset + size:
+                return None
+            payload = bytes(self._input[offset:offset + size])
+            del self._input[:offset + size]
+            opcode, final = first & 0x0f, bool(first & 0x80)
+            if opcode == 8:
+                raise ConnectionClosedError('room socket closed by the server')
+            if opcode == 9:
+                self._frame(10, payload)
+                continue
+            if opcode == 10:
+                continue
+            if opcode in (1, 2):
+                if self._fragment_type:
+                    raise ChatProtocolError('Invalid room socket fragments')
+                self._fragment_type, self._fragment_compressed = opcode, bool(first & 0x40) and self._inflate is not None
+                self._fragments = bytearray(payload)
+            elif opcode == 0 and self._fragment_type:
+                self._fragments += payload
+            else:
+                raise ChatProtocolError('Invalid room socket frame')
+            if not final:
+                continue
+            kind, data = self._fragment_type, bytes(self._fragments)
+            self._fragment_type, self._fragments = 0, bytearray()
+            if self._fragment_compressed:
+                data = self._inflate.decompress(data + b'\x00\x00\xff\xff', MAX_PACKET_BYTES)
+                if self._server_reset:
+                    self._inflate = __import__('zlib').decompressobj(-15)
+            if kind == 2:
+                return data
+        return None
+
+    def recv(self, timeout):
+        deadline = time.monotonic() + timeout
+        while True:
+            message = self._parse()
+            if message is not None:
+                return message
+            if not self._fill(deadline - time.monotonic()) and time.monotonic() >= deadline:
+                raise TimeoutError()
+
+    def close_socket(self):
+        curl, self._curl = getattr(self, '_curl', None), None
+        if curl is not None:
+            try:
+                curl.close()
+            except Exception:
+                pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close_socket()
+        return False
+
+
 def connect_socket(url, headers, *, timeout=10):
-    """Open the socket with the app's handshake header order (Host first, the key and the
-    permessage-deflate offer Chromium adds last)."""
-    from websockets.datastructures import Headers
-    from websockets.protocol import State
-    from websockets.sync.client import ClientConnection, connect
-
-    class AppHandshake(ClientConnection):
-        def handshake(self, additional_headers=None, user_agent_header=None, timeout=None):
-            with self.send_context(expected_state=State.CONNECTING):
-                self.request = self.protocol.connect()
-                generated = self.request.headers
-                ordered = Headers()
-                ordered['Host'] = generated['Host']
-                for key, value in headers:
-                    ordered[key] = value
-                ordered['Sec-WebSocket-Key'] = generated['Sec-WebSocket-Key']
-                if 'Sec-WebSocket-Extensions' in generated:
-                    ordered['Sec-WebSocket-Extensions'] = generated['Sec-WebSocket-Extensions']
-                self.request.headers = ordered
-                self.protocol.send_request(self.request)
-            if not self.response_rcvd.wait(timeout):
-                raise TimeoutError('timed out while waiting for handshake response')
-            if self.protocol.handshake_exc is not None:
-                raise self.protocol.handshake_exc
-
-    return connect(url, create_connection=AppHandshake, user_agent_header=None, open_timeout=timeout,
-                   close_timeout=1, max_size=MAX_PACKET_BYTES, ping_interval=None)
+    return CurlWebSocket(url, headers, timeout=timeout)
 
 
 class AnchorSocket:
@@ -343,6 +607,9 @@ class AnchorSocket:
         self.next_status_at = None
         self.heartbeat_seconds = MIN_HEARTBEAT_SECONDS
         self.cursor = '0'
+        self.host = None          # tests: a fixed socket host
+        self.dictionary = None
+        self.dictionary_source = lambda stream: __import__('Libs.zstd_dict', fromlist=['ensure']).ensure(stream)
 
     def start(self):
         if self._thread is None:
@@ -427,21 +694,33 @@ class AnchorSocket:
         device_id, install_id = str(record.get('device_id', '')), str(record.get('install_id', ''))
         common = stream.client.mobile_params(device_id=device_id, install_id=install_id)
         ids = record.get('identifiers', {}) or {}
+        # The app asks for zstd_dict once its Gecko dictionary is on the device, gzip until then.
+        self.dictionary = self.dictionary_source(stream)
         params = socket_params(common, room_id=self.room_id, session_id=stream._cookie_value('sessionid') or '',
-                               cdid=ids.get('cdid', ''), openudid=ids.get('openudid', ''))
-        url = socket_url(params)
+                               cdid=ids.get('cdid', ''), openudid=ids.get('openudid', ''),
+                               compress='zstd_dict' if self.dictionary else 'gzip',
+                               zstd_dict_version=self.dictionary.version if self.dictionary else None)
+        from Libs import client_versions
+        from Libs.domain_routing import resolve_host, tnc_state, ttnet_trace_id
+        import requests
+        # TTNet sends the socket to TNC's host for webcast-ws.tiktokv.com; Origin keeps the original.
+        host = self.host or resolve_host(SOCKET_HOST, stream.s) or SOCKET_HOST
+        url = socket_url(params, host=host)
         frame_url = f'wss://{SOCKET_HOST}{SOCKET_PATH}'
         sign = lambda items: {item['id']: item['x-cylons'] for item in self.signer(items, record)}
-        now = int(self.clock())
-        cylons = sign([{'id': 'handshake', 'url': url, 'timestamp': now}])['handshake']
-        from Libs.domain_routing import ttnet_trace_id
-        import requests
+        cylons = sign([{'id': 'handshake', 'url': url, 'timestamp': int(self.clock())}])['handshake']
+        tnc = tnc_state(stream.s)
         jar = getattr(stream.s.cookies, 'jar', stream.s.cookies)
         cookie = requests.cookies.get_cookie_header(
             jar, requests.Request('GET', url.replace('wss://', 'https://', 1)).prepare()) or ''
-        headers = handshake_headers(host=SOCKET_HOST, user_agent=stream.client.android_user_agent(), cookie=cookie,
-                                    trace_id=ttnet_trace_id(device_id, record.get('aid', '1233')),
-                                    reconnects=reconnects, last_error=last_error, cylons=cylons)
+        release = client_versions.android_release()
+        headers = handshake_headers(
+            user_agent=stream.client.android_user_agent(),
+            webcast_sdk_version=common.get('webcast_sdk_version', ''),
+            ttnet_version=release.get('ttnet_version') or client_versions.BUILTIN_ANDROID['ttnet_version'],
+            tnc_abtest=tnc.get('abtest', ''), tnc_etag=tnc.get('etag', ''), cookie=cookie,
+            trace_id=ttnet_trace_id(device_id, record.get('aid', '1233')),
+            reconnects=reconnects, last_error=last_error, cylons=cylons)
         ws = self.connector(url, headers)
         with ws:
             with self._lock:
@@ -499,6 +778,8 @@ class AnchorSocket:
         hb = {'next_seq': 2, 'last_due': started, 'interval': self.heartbeat_seconds, 'exp': None}
         planned, pending_acks = [], []
         plan_after = started + 3          # the room's first response sets the heartbeat interval
+        ping_interval = getattr(ws, 'ping_interval', 0) or 0     # the server's Handshake-Options
+        next_ping = started + ping_interval if ping_interval else None
         try:
             while not self._stop.is_set():
                 now = self.clock()
@@ -511,13 +792,16 @@ class AnchorSocket:
                 if now >= plan_after and not any(entry['kind'] == 'hb' and entry['due'] > now + 15
                                                  for entry in planned):
                     new = self._plan(now, hb)
+                if next_ping is not None and now >= next_ping:
+                    ws.ping()
+                    next_ping = now + ping_interval
                 acks = []
                 if pending_acks:
-                    handled = self.clock()
-                    for logid, ext, at in pending_acks:
-                        acks.append((f'ack{logid}', logid, logid, SERVICE_IM, list(java_hashmap_order({
-                            'queue_length': '0', 'client_handle_ms': str(max(1, int((handled - at) * 1000)))
-                        }).items()), 'none', 'ack', ext.encode('utf-8'), int(handled)))
+                    # client_handle_ms is the app's own handling time (decode to ack), not the network.
+                    for logid, ext, handle_ms in pending_acks:
+                        acks.append((f'ack{logid}', ack_seqid(logid), logid, SERVICE_IM, list(java_hashmap_order({
+                            'queue_length': '0', 'client_handle_ms': str(max(1, handle_ms))
+                        }).items()), 'none', 'ack', ext.encode('utf-8'), int(self.clock())))
                     pending_acks = []
                 if new or acks:
                     signed = sign([{'id': f[0], 'url': frame_url, 'timestamp': f[8], 'body': f[7]}
@@ -532,6 +816,8 @@ class AnchorSocket:
                     entry = planned.pop(0)
                     self._send_signed(ws, entry['frame'], entry['cylons'])
                 upcoming = planned[0]['due'] if planned else now + 1.0
+                if next_ping is not None:
+                    upcoming = min(upcoming, next_ping)
                 wait = max(0.05, min(upcoming - now, 1.0, (plan_after - now) if now < plan_after else 1.0))
                 try:
                     packet = ws.recv(timeout=wait)
@@ -539,7 +825,8 @@ class AnchorSocket:
                     continue
                 if not isinstance(packet, bytes):
                     continue
-                downlink = decode_downlink(packet)
+                received = time.perf_counter()
+                downlink = decode_downlink(packet, self.dictionary)
                 if downlink.payload_type == 'close':
                     raise ChatProtocolError('Room socket closed by the server')
                 if downlink.heartbeat_duration:
@@ -550,7 +837,8 @@ class AnchorSocket:
                 if downlink.cursor:
                     self.cursor = downlink.cursor
                 if downlink.need_ack and downlink.internal_ext and downlink.payload_type in ('msg', 'im_enter_room_resp'):
-                    pending_acks.append((downlink.logid, downlink.internal_ext, self.clock()))
+                    pending_acks.append((downlink.logid, downlink.internal_ext,
+                                         int((time.perf_counter() - received) * 1000)))
         finally:
             # Unsent status messages go out again (over HTTP if the socket stays down).
             self._drop_statuses(planned)

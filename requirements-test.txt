@@ -1,1 +1,2 @@
 -r requirements.txt
+zstandard>=0.23

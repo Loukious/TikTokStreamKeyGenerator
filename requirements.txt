@@ -9,3 +9,4 @@ python-dotenv>=1.0.1
 packaging>=26.0
 truststore
 tzdata
+zstandard>=0.23
