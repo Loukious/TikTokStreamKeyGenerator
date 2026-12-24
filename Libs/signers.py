@@ -177,8 +177,8 @@ def _adopt_client_versions(data) -> None:
             _log(f"client_versions ignored: {exc}")
 
 
-def _post_signer_json(payload: dict, *, timeout: int = 20) -> tuple[dict, int, int]:
-    """POST to /signatures and return the checked JSON response, HTTP status and elapsed ms."""
+def _post_signer_json(payload: dict, *, timeout: int = 20, path: str = "signatures") -> tuple[dict, int, int]:
+    """POST to /signatures (or another signer path) and return the checked JSON, HTTP status and elapsed ms."""
     # Circuit breaker: while a recent 429 has the plan rate-limited, fail
     # fast instead of sending requests that are guaranteed to be rejected.
     if _rate_limit_wait_seconds is not None:
@@ -192,7 +192,7 @@ def _post_signer_json(payload: dict, *, timeout: int = 20) -> tuple[dict, int, i
     body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     headers = _headers(base_url)
     try:
-        response = requests.post(urljoin(base_url, "signatures"), headers=headers,
+        response = requests.post(urljoin(base_url, path), headers=headers,
                                  data=body, timeout=timeout, impersonate="chrome")
     except requests.exceptions.RequestException as exc:
         raise HostedSignerError(f'Signing service connection failed: {exc}') from exc
@@ -220,7 +220,7 @@ def _post_signer_json(payload: dict, *, timeout: int = 20) -> tuple[dict, int, i
         # Log the response body: it is the only place RapidAPI explains why
         # a call was rejected (quota vs subscription vs gateway).
         _log(
-            f"path=/signatures status={response.status_code} "
+            f"path=/{path} status={response.status_code} "
             f"elapsed_ms={elapsed_ms} error={detail[:300]}"
         )
         raise HostedSignerError.from_http(
@@ -239,6 +239,30 @@ def post_sdk_exchange(payload: dict, *, timeout: int = 20) -> dict:
         raise HostedSignerError("RapidAPI signer returned an invalid SDK exchange response")
     _log(f"path=/signatures sdk_exchange={payload.get('sdk_exchange', {}).get('exchange')} elapsed_ms={elapsed_ms}")
     return data
+
+
+def post_signature_items(items: list, *, implementation: str = "mobile", timeout: int = 20) -> list[dict]:
+    """/signatures/batch with independent items, each signed once at its own timestamp.
+
+    Used for Android websocket frames: each item returns only that frame's x-cylons.
+    """
+    mobile_api_ready()
+    if not _should_use_api():
+        raise HostedSignerError("RapidAPI signer key is required for request signing", kind=SignerFailureKind.SUBSCRIPTION)
+    data, status_code, elapsed_ms = _post_signer_json({"implementation": implementation, "items": items},
+                                                      timeout=timeout, path="signatures/batch")
+    signatures = data.get("signatures") if isinstance(data, dict) else None
+    if not isinstance(signatures, list) or len(signatures) != len(items):
+        raise HostedSignerError("RapidAPI signer returned an invalid signature batch")
+    out = []
+    for item in signatures:
+        headers = item.get("headers") if isinstance(item, dict) else None
+        if not isinstance(headers, dict) or not isinstance(headers.get("x-cylons"), str) or not headers["x-cylons"]:
+            raise HostedSignerError("Hosted API does not return websocket x-cylons signatures yet.")
+        out.append({"id": str(item.get("id", "")), "timestamp": int(item.get("timestamp", 0)),
+                    "x-cylons": headers["x-cylons"]})
+    _log(f"path=/signatures/batch status={status_code} elapsed_ms={elapsed_ms} items={len(items)}")
+    return out
 
 
 def _post_signatures(payload: dict, *, timeout: int = 20) -> dict[str, str]:

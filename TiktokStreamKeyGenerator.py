@@ -1651,6 +1651,23 @@ class Stream:
         except Exception as exc:
             print(f"Stream status report failed: {type(exc).__name__}")
 
+    def sendRoomUplink(self, *, seq_id, service, method, payload, msg_id, request_time_ms,
+                       device_id="", install_id="", priority_region=""):
+        """POST /webcast/room/uplink/: the Android app's fallback for room-socket messages while
+        its socket is down (LiveWebSocketApi.fallbackSendMessage), in its Retrofit field order."""
+        params = self._studio_params(device_id=device_id, install_id=install_id, priority_region=priority_region)
+        fields = (("seq_id", str(seq_id)), ("service", str(service)), ("method", str(method)),
+                  ("payload_encoding", "pb_base64"), ("payload", base64.b64encode(payload).decode("ascii")),
+                  ("header_msg_id", str(msg_id)), ("request_time_ms", str(request_time_ms)), ("trace_enable", "0"))
+        # OkHttp's form encoding escapes "/", "+" and "=" (and keeps "*").
+        body = "&".join(f"{key}={urllib.parse.quote(value, safe='*')}" for key, value in fields).encode()
+        payload_json = self._request_json_with_webcast_fallback(
+            "POST", self.getServerUrl() + "webcast/room/uplink/", params=params, data=body,
+            headers={"content-type": "application/x-www-form-urlencoded; charset=UTF-8", **self._store_region_headers()},
+            timeout=PING_ANCHOR_TIMEOUT_SECONDS)
+        _raise_for_webcast_error(payload_json, "LIVE status uplink")
+        return payload_json
+
     def anchorHeartbeat(self, status, device_id="", install_id="", priority_region="", room_id="", stream_id="", action="Anchor heartbeat"):
         streamInfo = self._pingAnchorStatus(
             status,
@@ -3485,6 +3502,8 @@ class StreamKeyGeneratorWindow(AccentWindow):
         self.suppress_donation_reminder = False
         self.anchor_heartbeat_in_flight = False
         self.anchor_heartbeat_error_count = 0
+        self.anchor_socket = None
+        self._anchor_socket_identity = None
         self.anchor_ping_status = ANCHOR_STATUS_DEFAULT
         # Focus tracking for polling throttling (True until first
         # changeEvent says otherwise, so startup behaves like focused).
@@ -6482,15 +6501,37 @@ class StreamKeyGeneratorWindow(AccentWindow):
             and self.current_stream_id
             and self.anchor_ping_status not in (ANCHOR_STATUS_DEFAULT, ANCHOR_STATUS_FINISH)
         )
-        if should_run:
-            # TikTok 48.3.3 heartbeats every 30 s (over its LIVE websocket); LIVE Studio pings every 5 s.
-            interval = 30000 if self._android_selected() else 5000
-            if self.anchor_heartbeat_timer.interval() != interval:
-                self.anchor_heartbeat_timer.setInterval(interval)
+        android = self._android_selected()
+        if should_run and not android:
+            # LIVE Studio pings every 5 s.
+            if self.anchor_heartbeat_timer.interval() != 5000:
+                self.anchor_heartbeat_timer.setInterval(5000)
             if not self.anchor_heartbeat_timer.isActive():
                 self.anchor_heartbeat_timer.start()
         else:
             self.anchor_heartbeat_timer.stop()
+        # TikTok 48.3.3 sends its anchor status over the LIVE room socket every 30 s (HTTP
+        # /webcast/room/uplink/ while the socket is down); its HTTP ping is only sent at start and finish.
+        self.sync_anchor_socket(should_run and android)
+
+    def sync_anchor_socket(self, should_run):
+        identity = (self.device_id, self.install_id, self.current_room_id, self.current_stream_id)
+        if should_run and self.anchor_socket is not None and self._anchor_socket_identity == identity:
+            return
+        socket, self.anchor_socket, self._anchor_socket_identity = self.anchor_socket, None, None
+        if socket is not None:
+            socket.stop(timeout=0)
+        if not should_run:
+            return
+        from Libs.anchor_socket import AnchorSocket
+        from Libs.signing_backend import websocket_signatures
+        self._anchor_socket_identity = identity
+        self.anchor_socket = AnchorSocket(
+            self.current_room_id, self.current_stream_id, self.stream_factory(),
+            lambda items, record: websocket_signatures(items, device_profile=record),
+            status=lambda: ANCHOR_STATUS_PAUSE if self.is_paused else ANCHOR_STATUS_LIVING,
+            on_status=lambda text: print(text))
+        self.anchor_socket.start()
 
     def set_stream_state(self, *, is_live, is_paused=False):
         previous_live = self.is_live
@@ -7587,6 +7628,7 @@ class StreamKeyGeneratorWindow(AccentWindow):
 
         stream_ended = False
         self.anchor_heartbeat_timer.stop()
+        self.sync_anchor_socket(False)
         self.pause_live_button.setEnabled(False)
         self.resume_live_button.setEnabled(False)
         self.end_live_button.setEnabled(False)
@@ -7630,6 +7672,7 @@ class StreamKeyGeneratorWindow(AccentWindow):
             return
         self._closing = True
         self.stop_chat()
+        self.sync_anchor_socket(False)
         self.invalidate_account_refresh()
         if self.settings_dialog.isVisible():
             self.settings_dialog.reject()

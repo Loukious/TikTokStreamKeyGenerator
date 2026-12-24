@@ -89,6 +89,25 @@ def signature_headers(timestamp, aid='8311', *, implementation='pc', device_prof
                   install_id=install_id, sdk_context=sdk_context, **kwargs)
 
 
+def websocket_signatures(items, *, device_profile):
+    """X-Cylons for Android websocket handshakes and uplink frames, in one signer request.
+
+    Each item is {id, url, timestamp[, body]}: the handshake URL with its query, or a frame
+    signed with the socket URL without its query and the frame payload as body.
+    """
+    items = list(items)
+    if is_development():
+        signer = _local_mobile(device_profile)
+        return [{'id': str(item['id']), 'timestamp': int(item['timestamp']),
+                 'x-cylons': signer.signature_headers(int(item['timestamp']), url=item['url'],
+                                                      body=item.get('body'))['x-cylons']} for item in items]
+    from Libs.signers import post_signature_items
+    return post_signature_items([
+        {'id': str(item['id']), 'url': item['url'], 'timestamp': int(item['timestamp']),
+         **({'body_base64': base64.b64encode(item['body']).decode()} if item.get('body') is not None else {})}
+        for item in items])
+
+
 def frame_sign(payload, *, implementation='pc', device_profile=None, **options):
     implementation = signing_implementation(implementation, device_profile)
     if implementation == 'ios' and device_profile is not None:

@@ -281,6 +281,15 @@ Camera requests omit those fields. Existing captured `create_params`, SDK state,
 registration options and query overrides are preserved in config when editing
 the IDs; they are not exposed as device-setting inputs.
 
+While an Android LIVE runs, the app keeps TikTok's LIVE room socket open as the
+Android app does (`Libs/anchor_socket.py`): it enters the room, sends IM
+heartbeats at the server's interval, acknowledges room messages, and reports the
+anchor's status every 30 seconds. While the socket is down, the status reports go
+to `/webcast/room/uplink/` instead. The HTTP anchor ping is only sent when the
+LIVE starts and ends. The handshake and every frame carry an `X-Cylons` signature
+from the RapidAPI signer: heartbeats and status reports are signed a minute ahead
+in one request, and acknowledgements as they are sent.
+
 Use **LIVE Campaigns** in the account panel to load the Campaign Center cards for
 the selected PC or Android account. The dialog shows titles, activity IDs, states,
 dates in UTC and a **Viewed** column, with search and state filters. Hover a title
