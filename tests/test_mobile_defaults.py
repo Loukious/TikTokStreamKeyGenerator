@@ -28,17 +28,17 @@ class MobileDefaultsTests(unittest.TestCase):
 
     def test_new_profile_and_registration_use_current_version(self):
         record = mobile_record_defaults({})
-        self.assertEqual(record['app_version'], '48.2.4')
-        self.assertEqual(record['version_code'], '2024802040')
+        self.assertEqual(record['app_version'], '48.3.3')
+        self.assertEqual(record['version_code'], '2024803030')
         self.assertEqual(record['ttnet_version'], '4.2.243.68-tiktok')
         self.assertEqual(record['cronet_version'], '61c46069_2026-11-11')
         device = generate_mobile_device()
         prepared = prepare_mobile_registration(device, encoding='json')
         query = parse_qs(urlsplit(prepared['url']).query)
-        self.assertEqual(query['app_version'], ['48.2.4'])
-        self.assertEqual(query['version_code'], ['480204'])
+        self.assertEqual(query['app_version'], ['48.3.3'])
+        self.assertEqual(query['version_code'], ['480303'])
         agent = prepared['headers']['user-agent']
-        self.assertTrue(agent.startswith('com.zhiliaoapp.musically/2024802040 (Linux; U; Android '), agent)
+        self.assertTrue(agent.startswith('com.zhiliaoapp.musically/2024803030 (Linux; U; Android '), agent)
         self.assertTrue(agent.endswith('; Cronet/TTNetVersion:61c46069 2026-11-11 QuicVersion:11b0c8c6 2026-10-27)'))
 
     def test_saved_old_defaults_upgrade_without_regenerating_identity(self):
@@ -61,11 +61,11 @@ class MobileDefaultsTests(unittest.TestCase):
                     self.assertEqual(result[key], original[key])
                 self.assertNotIn('header_sdk', result)
                 query = ClientImplementation('mobile', result).mobile_params(device_id='456', install_id='789')
-                self.assertEqual(query['version_name'], '48.2.4')
-                self.assertEqual(query['version_code'], '480204')
-                self.assertEqual(query['manifest_version_code'], '2024802040')
-                self.assertEqual(query['update_version_code'], '2024802040')
-                self.assertEqual(query['ttnet_version'], '4.2.243.68-tiktok')
+                self.assertEqual(query['version_name'], '48.3.3')
+                self.assertEqual(query['version_code'], '480303')
+                self.assertEqual(query['manifest_version_code'], '2024803030')
+                self.assertEqual(query['update_version_code'], '2024803030')
+                self.assertNotIn('ttnet_version', query)   # 48.3.3 sends no network-stack version on webcast
 
     def test_custom_metadata_and_current_header_context_are_preserved(self):
         saved = {'app_version': '48.0.0', 'version_code': '2024800000',
@@ -102,7 +102,7 @@ class MobileDefaultsTests(unittest.TestCase):
                       {'schema': 1, 'android': {**PUBLISHED['android'], 'manifest_version_code': 'x'}}):
             with self.subTest(value=value):
                 self.assertFalse(client_versions.record_published(value))
-        self.assertEqual(client_versions.android_release()['app_version'], '48.2.4')
+        self.assertEqual(client_versions.android_release()['app_version'], '48.3.3')
 
 
 class HostedResponseTests(unittest.TestCase):

@@ -107,7 +107,8 @@ from Libs.device_gen import (
 from Libs.studio_release import fetch_live_studio_latest_version, studio_webcast_sdk_version
 from Libs.signing_backend import signature_headers, is_development
 from Libs.ios_device_gen import register_ios_device_identifiers
-from Libs.client_profiles import (ClientImplementation, MOBILE_PLATFORMS, android_query, android_request_headers,
+from Libs.client_profiles import (ClientImplementation, MOBILE_PLATFORMS, android_param_order, android_query,
+                                  android_request_headers,
                                   device_records, mobile_platform, mobile_record_defaults, normalize_device_type,
                                   switch_mobile_platform)
 from Libs.mobile_requests import create_room_form, MOBILE_BROADCAST_MODES, MOBILE_ORIENTATIONS
@@ -539,6 +540,12 @@ class Stream:
                 install_id=self.client.record.get('install_id', '')).items()
                 if key in ('aid', 'device_id', 'iid', 'device_platform', 'version_code', 'version_name',
                            'ttnet_version', 'cronet_version')}
+            if self.s._tiktok_tnc_params.get('device_platform') == 'android':
+                # TTNet's own config request names its network stack (webcast requests do not).
+                from Libs import client_versions
+                release = client_versions.android_release()
+                for key in ('ttnet_version', 'cronet_version'):
+                    self.s._tiktok_tnc_params[key] = str(self.client.record.get(key) or release[key])
             self._apply_live_studio_headers()
         else:
             self.s.headers.update(build_common_headers(self.s))
@@ -1092,7 +1099,8 @@ class Stream:
             self._apply_live_studio_headers()
         if mobile and common['device_platform'] == 'android':
             self._activate_android()
-            url, data, request_headers = self._android_request(method, url, params, data, files, request_headers)
+            url, data, request_headers = self._android_request(method, url, android_param_order(params), data, files,
+                                                               request_headers)
             params, files = None, None
         elif mobile:
             request_headers = dict(requests.structures.CaseInsensitiveDict(

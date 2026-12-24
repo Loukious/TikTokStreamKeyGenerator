@@ -111,7 +111,7 @@ class WireTests(unittest.TestCase):
                 'oec-vc-sdk-version', 'x-vc-bdturing-sdk-version', 'x-tt-request-tag', 'rpc-persist-pyxis-policy-v-tnc',
                 'x-ss-dp', 'x-tt-store-region', 'x-tt-store-region-src')},
                 {'x-bd-kmsv': '0', 'x-tt-pba-encode': '4020', 'sdk-version': '2', 'passport-sdk-version': '1',
-                 'oec-cs-si-a': '2', 'oec-cs-sdk-version': 'v10.03.06-ov-android_V37', 'oec-vc-sdk-version': '3.2.4.i18n',
+                 'oec-cs-si-a': '2', 'oec-cs-sdk-version': 'v10.03.08-ov-android_V37', 'oec-vc-sdk-version': '3.2.4.i18n',
                  'x-vc-bdturing-sdk-version': '2.4.4.i18n', 'x-tt-request-tag': 'n=0;nr=011;bg=0;rs=112;s=-1;p=0',
                  'rpc-persist-pyxis-policy-v-tnc': '1', 'x-ss-dp': '1233', 'x-tt-store-region': 'tn',
                  'x-tt-store-region-src': 'uid'})
@@ -130,6 +130,17 @@ class WireTests(unittest.TestCase):
             query = target.split('?', 1)[1]
             self.assertIn('device_type=Pixel%208', query)
             self.assertIn('resolution=1080*2400', query)
+            # TikTok 48.3.3: the request's own parameters, then the common ones in the app's order.
+            from Libs.client_profiles import ANDROID_COMMON_ORDER
+            names = [part.split('=', 1)[0] for part in query.split('&')]
+            common = [name for name in names if name in ANDROID_COMMON_ORDER]
+            self.assertEqual(common, [name for name in ANDROID_COMMON_ORDER if name in common])
+            self.assertEqual(names[len(names) - len(common):], common)
+            self.assertFalse({'ttnet_version', 'cronet_version', 'android_id', 'clientudid', 'cdid', 'openudid'} & set(names))
+            for name in ('os', 'ssmix', '_rticket', 'ab_version', 'is_pad', 'app_type', 'timezone_offset', 'host_abi',
+                         'locale', 'content_language', 'ac2', 'uoo', 'build_number', 'ts', 'webcast_locale',
+                         'effect_sdk_version', 'current_network_quality_info'):
+                self.assertIn(name, names)
 
     def test_login_check_goes_through_chromium(self):
         with patch.object(gui.Stream, '__init__', return_value=None):

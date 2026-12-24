@@ -262,10 +262,10 @@ class ModeTests(unittest.TestCase):
         self.assertNotIn('install_id', params)
         self.assertNotIn('live_studio', params)
         self.assertNotIn('live_mode', params)
-        self.assertEqual(params['version_code'], '480204')
-        self.assertEqual(params['manifest_version_code'], '2024802040')
-        self.assertEqual(params['update_version_code'], '2024802040')
-        self.assertEqual(params['webcast_sdk_version'], '4730')
+        self.assertEqual(params['version_code'], '480303')
+        self.assertEqual(params['manifest_version_code'], '2024803030')
+        self.assertEqual(params['update_version_code'], '2024803030')
+        self.assertEqual(params['webcast_sdk_version'], '4740')
 
     def test_android_app_and_build_versions_stay_distinct(self):
         record = mobile_record_defaults({'app_version': '47.2.5', 'version_code': '2024702050',
@@ -318,13 +318,13 @@ class ModeTests(unittest.TestCase):
                         data=b'{}' if method == 'POST' else None)
                     query = parse_qs(urlsplit(sign.call_args.kwargs['url']).query)
                     self.assertEqual(query['device_platform'], ['android'])
-                    self.assertEqual(query['version_code'], ['480204'])
-                    self.assertEqual(query['manifest_version_code'], ['2024802040'])
-                    self.assertEqual(query['update_version_code'], ['2024802040'])
+                    self.assertEqual(query['version_code'], ['480303'])
+                    self.assertEqual(query['manifest_version_code'], ['2024803030'])
+                    self.assertEqual(query['update_version_code'], ['2024803030'])
                     if path.startswith('passport/'):
                         self.assertNotIn('webcast_sdk_version', query)
                     else:
-                        self.assertEqual(query['webcast_sdk_version'], ['4730'])
+                        self.assertEqual(query['webcast_sdk_version'], ['4740'])
 
     def test_ios_selection_persists_and_blocks_unverified_dual_mode(self):
         w = self.window()
@@ -393,7 +393,7 @@ class ModeTests(unittest.TestCase):
         self.assertEqual(sign.call_args.kwargs['implementation'], 'ios')
         self.assertEqual(sign.call_args.args[1], '1233')
         android = ClientImplementation('mobile', switch_mobile_platform(record, 'android'))
-        self.assertEqual(android.mobile_params(device_id='333', install_id='444')['version_name'], '48.2.4')
+        self.assertEqual(android.mobile_params(device_id='333', install_id='444')['version_name'], '48.3.3')
 
     def test_ios_gaming_form_matches_traced_screen_share_fields(self):
         for platform in ('iphone', 'ipad'):
@@ -525,7 +525,7 @@ class ModeTests(unittest.TestCase):
              patch.dict(routing._DISPATCH_CACHE, {'strategy_maps': [{'pc': 'cached'}], 'fetched_at': 10**12}):
             params = routing._tnc_discovery_params(stream.s)
             self.assertEqual((params['aid'], params['device_platform'], params['iid']), ('1233', 'android', '444'))
-            self.assertEqual(params['version_code'], '480204')
+            self.assertEqual(params['version_code'], '480303')
             self.assertEqual(params['ttnet_version'], '4.2.243.68-tiktok')
             self.assertEqual(params['cronet_version'], '61c46069_2026-11-11')
             self.assertNotIn('ttwebview_version', params)
@@ -743,11 +743,11 @@ class ModeTests(unittest.TestCase):
                     self.assertEqual(result['headers']['x-ss-stub'], hashlib.md5(body).hexdigest())
                     self.assertEqual(result['headers']['x-tt-request-tag'], 't=0;n=1')
                     self.assertEqual(parse_qs(urlsplit(result['url']).query)['device_platform'], ['android'])
-                    self.assertEqual(parse_qs(urlsplit(result['url']).query)['version_code'], ['480204'])
+                    self.assertEqual(parse_qs(urlsplit(result['url']).query)['version_code'], ['480303'])
                     decoded.append(json.loads(gzip.decompress(body if encoding == 'gzip' else tt_decrypt(body))))
                 self.assertEqual(decoded[0], decoded[1])
                 self.assertEqual(decoded[0]['header']['openudid'], record['identifiers']['android_id'])
-                self.assertEqual(decoded[0]['header']['version_code'], 480204)
+                self.assertEqual(decoded[0]['header']['version_code'], 480303)
 
     def test_captured_registration_transport_sends_gzip_but_hashes_json(self):
         import base64

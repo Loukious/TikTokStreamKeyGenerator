@@ -16,21 +16,21 @@ from Libs.app_paths import user_data_dir
 
 SCHEMA = 1
 BUILTIN_ANDROID = {
-    'app_version': '48.2.4',
-    'version_code': '480204',
-    'manifest_version_code': '2024802040',
-    'update_version_code': '2024802040',
+    'app_version': '48.3.3',
+    'version_code': '480303',
+    'manifest_version_code': '2024803030',
+    'update_version_code': '2024803030',
     'ttnet_version': '4.2.243.68-tiktok',
     'cronet_version': '61c46069_2026-11-11',
     'cronet_user_agent': 'Cronet/TTNetVersion:61c46069 2026-11-11 QuicVersion:11b0c8c6 2026-10-27',
-    'webcast_sdk_version': '4730',
-    'effect_sdk_version': '22.8.0',
+    'webcast_sdk_version': '4740',
+    'effect_sdk_version': '22.9.0',
     'header_sdk_version': 'v05.03.05-ov-android',
-    'media_sdk_version': '7.33.0.82300',
+    'media_sdk_version': '7.33.1.28200',
     'applog_git_hash': '2830775',
     'applog_sdk_version': '2.5.14.9',
     'applog_sdk_version_code': 205140990,
-    'oec_cs_sdk_version': 'v10.03.06-ov-android_V37',
+    'oec_cs_sdk_version': 'v10.03.08-ov-android_V37',
     'oec_vc_sdk_version': '3.2.4.i18n',
     'bdturing_sdk_version': '2.4.4.i18n',
 }
@@ -43,6 +43,11 @@ _EARLIER_ANDROID = (
     {'app_version': '47.9.3', 'manifest_version_code': '2024709030', 'ttnet_version': '4.2.243.66-tiktok',
      'cronet_version': '093e42e6_2026-09-28', 'webcast_sdk_version': '4700',
      'header_sdk_version': 'v05.03.04-ov-android'},
+    {'app_version': '48.2.4', 'manifest_version_code': '2024802040', 'update_version_code': '2024802040',
+     'version_code': '480204', 'ttnet_version': '4.2.243.68-tiktok', 'cronet_version': '61c46069_2026-11-11',
+     'webcast_sdk_version': '4730', 'effect_sdk_version': '22.8.0', 'header_sdk_version': 'v05.03.05-ov-android',
+     'media_sdk_version': '7.33.0.82300', 'applog_git_hash': '2830775', 'applog_sdk_version': '2.5.14.9',
+     'applog_sdk_version_code': 205140990, 'oec_cs_sdk_version': 'v10.03.06-ov-android_V37'},
 )
 _EARLIER_APPLOG = ('43cd1bf', '2.5.14.6', 205140690)
 _FILE = 'client_versions.json'

@@ -81,6 +81,87 @@ def android_request_headers(*, aid, device_id, user_agent, cookie='', content_ty
     return headers
 
 
+# The common parameters TikTok 48.3.3 appends to an Android webcast request, in its order, after the
+# request's own ones (read from the app's own URLs). The app sends no cdid, openudid, android_id,
+# clientudid, ttnet_version or cronet_version on these requests.
+ANDROID_COMMON_ORDER = (
+    'device_platform', 'os', 'ssmix', '_rticket', 'channel', 'aid', 'app_name', 'version_code', 'version_name',
+    'manifest_version_code', 'update_version_code', 'ab_version', 'resolution', 'dpi', 'device_type', 'device_brand',
+    'language', 'os_api', 'os_version', 'ac', 'is_pad', 'current_region', 'app_type', 'sys_region', 'last_install_time',
+    'mcc_mnc', 'timezone_name', 'carrier_region_v2', 'residence', 'app_language', 'carrier_region', 'timezone_offset',
+    'host_abi', 'locale', 'content_language', 'ac2', 'uoo', 'op_region', 'build_number', 'region', 'ts', 'iid',
+    'device_id', 'webcast_sdk_version', 'webcast_language', 'webcast_locale', 'effect_sdk_version',
+    'current_network_quality_info')
+_NETWORK_QUALITY = {}
+
+
+def _network_quality(device_id):
+    """current_network_quality_info: TTNet's network estimate, good home Wi-Fi, steady within a run."""
+    import json
+    import random
+    rng = _NETWORK_QUALITY.setdefault(str(device_id), random.Random())
+    rtt = rng.randint(18, 45)
+    return json.dumps({'tcp_rtt': rtt, 'quic_rtt': rtt, 'http_rtt': rtt + rng.randint(0, 3),
+                       'downstream_throughput_kbps': rng.randint(9000, 24000), 'quic_send_loss_rate': -1,
+                       'quic_receive_loss_rate': -1, 'net_effective_connection_type': 8,
+                       'video_download_speed': rng.randint(2500, 7500)}, separators=(',', ':'))
+
+
+def _timezone_offset(name, fallback):
+    try:
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        return str(int(datetime.now(ZoneInfo(str(name))).utcoffset().total_seconds()))
+    except Exception:
+        return str(fallback or 0)
+
+
+def android_common_params(record, *, device_id, install_id):
+    """TikTok 48.3.3's common webcast parameters for an Android profile (values a profile can source)."""
+    import time
+    fp = record.get('fingerprint', {})
+    region = country_code(fp.get('region')).upper() if country_code(fp.get('region')) else ''
+    versions = mobile_version_params(record)
+    release = client_versions.android_release()
+    sim = ''
+    if device_id:
+        try:
+            from Libs import sdk_session
+            sim = str((sdk_session.device_state(device_id) or {}).get('sim_operator') or '')
+        except Exception:
+            sim = ''
+    install_ms = record.get('apk_first_install_time')
+    from Libs.mobile_device_gen import ttnet_resolution
+    now = time.time()
+    values = {
+        'device_platform': 'android', 'os': 'android', 'ssmix': 'a', '_rticket': str(int(now * 1000)),
+        'channel': 'googleplay', 'aid': str(record.get('aid') or '1233'), 'app_name': 'musical_ly',
+        **versions, 'ab_version': versions['version_name'],
+        'resolution': ttnet_resolution(fp.get('resolution')), 'dpi': fp.get('dpi'), 'device_type': fp.get('model'),
+        'device_brand': fp.get('brand'), 'language': fp.get('language') or 'en', 'os_api': fp.get('os_api'),
+        'os_version': fp.get('os_version'), 'ac': 'wifi', 'is_pad': '0', 'current_region': region, 'app_type': 'normal',
+        'sys_region': region, 'last_install_time': str(int(install_ms) // 1000) if install_ms else None,
+        'mcc_mnc': sim or None, 'timezone_name': fp.get('timezone_name'),
+        'carrier_region_v2': sim[:3] or None, 'residence': region, 'app_language': 'en',
+        'carrier_region': region if sim else None,
+        'timezone_offset': _timezone_offset(fp.get('timezone_name'), fp.get('tz_offset')),
+        'host_abi': fp.get('cpu_abi') or 'arm64-v8a', 'locale': 'en', 'content_language': 'en,', 'ac2': 'wifi5g',
+        'uoo': '0', 'op_region': region, 'build_number': versions['version_name'], 'region': region,
+        'ts': str(int(now)), 'iid': str(install_id), 'device_id': str(device_id), 'webcast_language': 'en',
+        'webcast_locale': f'en_{region}' if region else 'en', 'effect_sdk_version': release.get('effect_sdk_version'),
+        'current_network_quality_info': _network_quality(device_id),
+    }
+    return {key: str(value) for key, value in values.items() if value not in (None, '')}
+
+
+def android_param_order(params):
+    """The request's own parameters first, then the common ones in the app's order."""
+    pairs = params.items() if hasattr(params, 'items') else params
+    own = [(key, value) for key, value in pairs if key not in ANDROID_COMMON_ORDER]
+    common = dict(params)
+    return own + [(key, common[key]) for key in ANDROID_COMMON_ORDER if key in common]
+
+
 # The Webcast SDK uses a version series independent of the TikTok app.
 _IOS_WEBCAST_SDK_VERSIONS = {'46.5.0': '4560'}
 
@@ -234,7 +315,9 @@ def mobile_record_defaults(record):
         result['version_code'] = release['manifest_version_code']
     header_sdk = result.get('header_sdk')
     if (isinstance(header_sdk, dict) and str(result['app_version']) == release['app_version']
-            and header_sdk.get('sdk_version') in {entry.get('header_sdk_version') for entry in earlier}):
+            and header_sdk.get('sdk_version') in {entry.get('header_sdk_version') for entry in earlier}
+            - {release.get('header_sdk_version')}):
+        # (An earlier release can ship the current SDK: 48.2.4 and 48.3.3 share v05.03.05.)
         # Old captured header state cannot be promoted into a new SDK session.
         result.pop('header_sdk')
     result.setdefault('request_params', {})
@@ -293,27 +376,7 @@ class ClientImplementation:
             if region:
                 params['priority_region'] = region
             return params
-        fp = self.record.get('fingerprint', {})
-        identifiers = self.record.get('identifiers', {})
-        params = {
-            'aid': self.aid, 'app_name': 'musical_ly',
-            'device_platform': 'android', 'channel': 'googleplay',
-            **mobile_version_params(self.record),
-            'ttnet_version': self.record.get('ttnet_version', client_versions.android_release()['ttnet_version']),
-            'cronet_version': self.record.get('cronet_version', client_versions.android_release()['cronet_version']),
-            'language': 'en', 'app_language': 'en', 'webcast_language': 'en',
-        }
-        for source, dest in (('model', 'device_type'), ('brand', 'device_brand'),
-                             ('os_version', 'os_version'), ('os_api', 'os_api'),
-                             ('resolution', 'resolution'), ('dpi', 'dpi'),
-                             ('timezone_name', 'timezone_name'), ('region', 'region'),
-                             ('android_id', 'android_id'), ('clientudid', 'clientudid')):
-            value = fp.get(source) or identifiers.get(source)
-            if value:
-                params[dest] = str(value)
-        if params.get('resolution'):
-            from Libs.mobile_device_gen import ttnet_resolution
-            params['resolution'] = ttnet_resolution(params['resolution'])   # the app sends width*height
+        params = android_common_params(self.record, device_id=device_id, install_id=install_id)
         params.update(self.record.get('request_params', {}))
         if webcast_sdk_version:
             params['webcast_sdk_version'] = webcast_sdk_version
