@@ -63,6 +63,8 @@ class PassportTokenTests(unittest.TestCase):
         self.assertEqual(list(data), ['req_content', 'req_sign', 'timestamp', 'ts_sign'])   # Gson's field order
         self.assertEqual((data['req_content'], data['timestamp'], data['ts_sign']), ('ticket,path,timestamp', 1766600000, ''))
         self.assertNotIn(b' ', raw)
+        self.assertNotIn(b'=', raw)   # Gson writes '=' (Base64 padding) as \u003d
+        self.assertEqual(pt.gson_json({'a': 'x=<>&\''}), '{"a":"x\\u003d\\u003c\\u003e\\u0026\\u0027"}')
         key = ECC.import_key(base64.b64decode(values['tt-ticket-guard-public-key']), curve_name='P-256')
         DSS.new(key, 'fips-186-3', encoding='der').verify(
             SHA256.new(b'ticket=token-value&path=/webcast/room/create/&timestamp=1766600000'),

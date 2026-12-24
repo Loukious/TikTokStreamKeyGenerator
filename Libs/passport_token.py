@@ -152,7 +152,15 @@ def client_data(device_id, ticket, path, timestamp):
     sign = DSS.new(key, 'fips-186-3', encoding='der').sign(SHA256.new(content))
     data = {'req_content': 'ticket,path,timestamp', 'req_sign': base64.b64encode(sign).decode(),
             'timestamp': int(timestamp), 'ts_sign': ''}
-    return base64.b64encode(json.dumps(data, separators=(',', ':')).encode()).decode()
+    return base64.b64encode(gson_json(data).encode()).decode()
+
+
+def gson_json(data):
+    """JSON as a default Gson writes it: compact, with its HTML-safe escapes (= < > & ')."""
+    text = json.dumps(data, separators=(',', ':'), ensure_ascii=False)
+    for char, escape in (('<', '\\u003c'), ('>', '\\u003e'), ('&', '\\u0026'), ('=', '\\u003d'), ("'", '\\u0027')):
+        text = text.replace(char, escape)
+    return text
 
 
 def request_headers(device_id, sessionid, url, timestamp):
