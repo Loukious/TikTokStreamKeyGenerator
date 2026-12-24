@@ -221,6 +221,9 @@ ANCHOR_STATUS_FINISH = 4
 PING_ANCHOR_TIMEOUT_SECONDS = 2.5
 ROOM_HAS_FINISHED_CODES = {"30003", "30003001"}
 ROOM_IS_LIVING_CODE = "4003150"
+# Android activations this run, per device ID: when last attempted and whether one succeeded.
+_ANDROID_ACTIVATIONS = {}
+_ANDROID_ACTIVATION_LOCK = threading.Lock()
 PERCEPTION_VIOLATION_SCENES = (7, 10, 16)
 ACCOUNT_INFO_TIMEOUT_MS = 60000
 LOCAL_PROXY_DEFAULT_PORT = 19350
@@ -964,6 +967,42 @@ class Stream:
             **({"allow_redirects": False} if not retry else {}),
         )
 
+    def _activate_android(self):
+        """Activate the Android installation as TikTok 48.2.4 does at each start (app_alert_check).
+
+        Once a run per device, again after 15 minutes at the earliest, like the app's AppLog. It
+        waits for the device's security-SDK state so it reports the same boot time and SIM. A
+        failure is only logged: the installation's IDs are already issued.
+        """
+        record = self.client.record
+        device_id = str(record.get('device_id') or '')
+        if not device_id or not record.get('install_id'):
+            return
+        from Libs import sdk_session
+        from Libs.mobile_device_gen import build_mobile_activation
+        state = sdk_session.device_state(device_id)
+        if not state:
+            return
+        with _ANDROID_ACTIVATION_LOCK:
+            entry = _ANDROID_ACTIVATIONS.setdefault(device_id, {'at': None, 'done': False})
+            if entry['at'] is not None and time.monotonic() - entry['at'] < 15 * 60:
+                return
+            entry['at'] = time.monotonic()
+            first = not entry['done']
+        try:
+            url, params = build_mobile_activation(record, state)
+            # AppLog's own request tag: n=1 until the app's first successful activation.
+            url, _, headers = self._android_request('GET', url, params, None, None,
+                                                    {'x-tt-request-tag': f"t=0;n={1 if first else 0}"})
+            response = self.s.request(method='GET', url=url, headers=headers, timeout=12, allow_redirects=False)
+            if response.status_code == 200 and (response.json() or {}).get('message') == 'success':
+                with _ANDROID_ACTIVATION_LOCK:
+                    entry['done'] = True
+            else:
+                print(f"Android activation was not confirmed (HTTP {response.status_code})")
+        except Exception as exc:
+            print(f"Android activation failed: {type(exc).__name__}")
+
     def _android_request(self, method, url, params, data, files, caller_headers):
         """Serialize, sign and order an Android request as TikTok 48.2.4's network stack sends it.
 
@@ -1052,6 +1091,7 @@ class Stream:
                     params['os_version'] = common['os_version']
             self._apply_live_studio_headers()
         if mobile and common['device_platform'] == 'android':
+            self._activate_android()
             url, data, request_headers = self._android_request(method, url, params, data, files, request_headers)
             params, files = None, None
         elif mobile:

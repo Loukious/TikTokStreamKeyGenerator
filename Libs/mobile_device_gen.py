@@ -350,3 +350,85 @@ def register_mobile_device_identifiers(session=None, timeout=25, *, device_profi
     if return_profile:
         return registered
     return registered['device_id'], registered['install_id']
+
+
+ACTIVATION_PATH = '/service/2/app_alert_check/'
+ANDROID_PACKAGE = 'com.zhiliaoapp.musically'
+
+
+def ttnet_resolution(value):
+    """The screen size as the app's request parameters carry it: width*height (profile "2400x1080" -> "1080*2400")."""
+    text = str(value or '')
+    if 'x' in text:
+        height, _, width = text.partition('x')
+        return f'{width}*{height}'
+    return text
+
+
+def _java_gzip(raw):
+    """GZIPOutputStream's output: default level, no file time, OS byte 0."""
+    compressed = gzip.compress(raw, compresslevel=6, mtime=0)
+    return compressed[:9] + b'\x00' + compressed[10:]
+
+
+def _android_base64(data):
+    """Android's Base64.encode(data, URL_SAFE): padded, with a newline after every 76 characters and at the end."""
+    text = base64.urlsafe_b64encode(data).decode('ascii')
+    return ''.join(text[index:index + 76] + '\n' for index in range(0, len(text), 76))
+
+
+def _raw_offset_hours(timezone_name, fallback):
+    """TimeZone.getRawOffset() in hours as a Java float prints it (standard time, so no daylight saving)."""
+    try:
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        zone = ZoneInfo(str(timezone_name))
+        now = datetime.now(zone)
+        hours = (now.utcoffset() - now.dst()).total_seconds() / 3600
+    except Exception:
+        hours = float(fallback or 0)
+    return repr(max(-12.0, min(12.0, float(hours))))
+
+
+def build_mobile_activation(record, device_state=None, *, host=None, now_ms=None, req_id=None, seed=None):
+    """AppLog's activation (app_alert_check) as TikTok 48.2.4 sends it at each start.
+
+    The app builds its AppLog query (its common parameters, then req_id, timezone, package,
+    SIM and boot time), keeps aid and device_id readable and sends the whole query gzipped
+    and ttEncrypted as tt_info. device_state is the device's saved security-SDK state: its
+    boot time and SIM, so activation reports what the SDK does. Values without a source here
+    (carrier name, Google advertising ID, the app's extra AppLog parameters) are left out.
+    Returns the URL without a query and the query's (name, value) pairs.
+    """
+    from Libs.client_profiles import mobile_record_defaults, mobile_version_params
+    from .mobile_log_encrypt_codec import tt_encrypt
+    if not record.get('app_version'):
+        record = mobile_record_defaults(record)
+    fp, ids = record.get('fingerprint', {}), record.get('identifiers', {})
+    state = device_state if isinstance(device_state, dict) else {}
+    now_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    versions = mobile_version_params(record)
+    pairs = [('device_platform', 'android'), ('os', 'android'), ('ssmix', 'a'), ('_rticket', str(now_ms)),
+             ('cdid', ids.get('cdid')), ('channel', 'googleplay'), ('aid', str(record.get('aid') or '1233')),
+             ('app_name', 'musical_ly'), ('version_code', versions.get('version_code')),
+             ('version_name', versions.get('version_name')),
+             ('manifest_version_code', versions.get('manifest_version_code')),
+             ('update_version_code', versions.get('update_version_code')),
+             ('resolution', ttnet_resolution(fp.get('resolution'))), ('dpi', fp.get('dpi')),
+             ('device_type', fp.get('model')), ('device_brand', fp.get('brand')), ('language', fp.get('language') or 'en'),
+             ('os_api', fp.get('os_api')), ('os_version', str(fp.get('os_version') or '')[:10]), ('ac', 'wifi'),
+             ('iid', record.get('install_id')), ('device_id', record.get('device_id')), ('openudid', ids.get('openudid')),
+             ('req_id', str(uuid.uuid4()) if req_id is None else str(uuid.UUID(str(req_id)))),
+             ('timezone', _raw_offset_hours(fp.get('timezone_name'), fp.get('timezone'))),
+             ('package', ANDROID_PACKAGE), ('real_package_name', ANDROID_PACKAGE)]
+    if state.get('sim_operator'):
+        pairs += [('mcc_mnc', state['sim_operator']), ('sim_region', str(fp.get('region') or '').lower())]
+    if state.get('boot_time'):
+        # currentTimeMillis() - elapsedRealtime(): the boot time, give or take the call's few milliseconds.
+        pairs.append(('custom_bt', str(int(state['boot_time']) * 1000 + secrets.randbelow(10))))
+    # Uri.getQuery(): the query decoded, so the encrypted text has plain values.
+    inner = '&'.join(f'{name}={value}' for name, value in pairs if value not in (None, ''))
+    tt_info = _android_base64(tt_encrypt(_java_gzip(inner.encode('utf-8')), seed=seed))
+    host = host or record.get('registration_options', {}).get('host') or REGISTRATION_HOSTS[0]
+    return f'https://{host}{ACTIVATION_PATH}', [('aid', str(record.get('aid') or '1233')),
+                                                ('device_id', str(record.get('device_id'))), ('tt_info', tt_info)]

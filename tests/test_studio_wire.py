@@ -95,7 +95,7 @@ class WireTests(unittest.TestCase):
 
     def test_mobile_requests_do_not_look_like_a_browser(self):
         record = {**generate_mobile_device(), 'device_id': '7100000000000000003', 'install_id': '7100000000000000004'}
-        record['fingerprint'] = {**record['fingerprint'], 'model': 'Pixel 8', 'resolution': '1080*2400'}
+        record['fingerprint'] = {**record['fingerprint'], 'model': 'Pixel 8', 'resolution': '2400x1080'}
         self.send('mobile', record)
         for index, (method, target, pairs, body) in enumerate(self.requests):
             headers = dict(pairs)

@@ -84,6 +84,13 @@ def _session(device_id):
     return _sessions[device_id]
 
 
+def device_state(device_id):
+    """The device's saved security-SDK values (boot time, SIM, ...), or None before any exchange."""
+    with _lock:
+        state = _session(str(device_id))['device_state']
+        return dict(state) if isinstance(state, dict) else None
+
+
 def applies(record):
     from Libs.client_profiles import signing_implementation
     return bool(record and record.get('device_id') and record.get('install_id')

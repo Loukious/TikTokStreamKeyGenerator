@@ -311,6 +311,9 @@ class ClientImplementation:
             value = fp.get(source) or identifiers.get(source)
             if value:
                 params[dest] = str(value)
+        if params.get('resolution'):
+            from Libs.mobile_device_gen import ttnet_resolution
+            params['resolution'] = ttnet_resolution(params['resolution'])   # the app sends width*height
         params.update(self.record.get('request_params', {}))
         if webcast_sdk_version:
             params['webcast_sdk_version'] = webcast_sdk_version
