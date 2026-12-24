@@ -187,7 +187,7 @@ class CampaignTests(unittest.TestCase):
         self.assertEqual(query['device_id'], ['111'])
         self.assertEqual(query['iid'], ['222'])
         self.assertNotIn('install_id', query)
-        self.assertEqual(request['headers']['x-argus'], 'mobile')
+        self.assertEqual(request['headers']['X-Argus'], 'mobile')
         self.assertFalse(request['allow_redirects'])
         self.assertEqual(sign.call_args.kwargs['url'], request['url'])
         self.assertEqual(sign.call_args.kwargs['body'], request['data'])

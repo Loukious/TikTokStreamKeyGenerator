@@ -17,6 +17,70 @@ ANDROID_FRAME_SDK = {
 ANDROID_471_FRAME_SDK = {**ANDROID_FRAME_SDK, 'sdk_version': 'v05.03.01-ov-android'}
 ANDROID_FIXTURE_FRAME_SDK = {**ANDROID_471_FRAME_SDK, 'metadata_field7': 4, 'captured_rule_1008': False}
 
+# What TikTok 48.2.4's network stack (TTNet) sends with a foreground app request, read from the
+# app's own request header lists. Its PNS region headers (rpc-persist-pns-region-*) carry the
+# phone's location and the token/ticket-guard headers come from a logged-in app, so neither is sent.
+ANDROID_REQUEST_TAG = 'n=0;nr=011;bg=0;rs=112;s=-1;p=0'
+# Android's Uri.encode: everything but letters, digits and these is percent-encoded (a space as %20).
+_ANDROID_QUERY_SAFE = "-_.!~*'()"
+
+
+def android_query(params):
+    """Encode a query as TikTok's Android client does: "*" stays, "/" and "," and a space are escaped."""
+    from urllib.parse import quote
+    pairs = params.items() if hasattr(params, 'items') else params
+    return '&'.join(quote(str(key), safe=_ANDROID_QUERY_SAFE) + '=' + quote(str(value), safe=_ANDROID_QUERY_SAFE)
+                    for key, value in pairs if value is not None)
+
+
+def android_request_headers(*, aid, device_id, user_agent, cookie='', content_type=None, extra=None,
+                            store_region='', store_region_src='', ticket_ms=None, stub=None, signatures=None):
+    """An Android app request's headers in the order TTNet sends them.
+
+    Signatures go last as X-Argus, X-Gorgon, X-Khronos, X-Ladon; the body's X-SS-STUB follows Content-Type.
+    """
+    import time
+    from Libs.domain_routing import ttnet_trace_id
+    release = client_versions.android_release()
+    headers = {}
+    if cookie:
+        headers['Cookie'] = cookie
+    headers.update({
+        'x-bd-kmsv': '0',
+        'X-SS-REQ-TICKET': str(ticket_ms or int(time.time() * 1000)),
+        'x-tt-pba-encode': '4020',
+        'sdk-version': '2',
+        'passport-sdk-version': '1',
+        'oec-cs-si-a': '2',
+        'oec-cs-sdk-version': release.get('oec_cs_sdk_version') or client_versions.BUILTIN_ANDROID['oec_cs_sdk_version'],
+        'oec-vc-sdk-version': release.get('oec_vc_sdk_version') or client_versions.BUILTIN_ANDROID['oec_vc_sdk_version'],
+        'x-vc-bdturing-sdk-version': (release.get('bdturing_sdk_version')
+                                      or client_versions.BUILTIN_ANDROID['bdturing_sdk_version']),
+        'x-tt-request-tag': ANDROID_REQUEST_TAG,
+    })
+    headers.update(extra or {})
+    if content_type:
+        headers['Content-Type'] = content_type
+        if stub:
+            headers['X-SS-STUB'] = str(stub).upper()   # the app writes the body's MD5 in capitals
+    if store_region:
+        headers['x-tt-store-region'] = store_region
+        if store_region_src:
+            headers['x-tt-store-region-src'] = store_region_src
+    headers['rpc-persist-pyxis-policy-v-tnc'] = '1'
+    headers['X-SS-DP'] = str(aid)
+    trace = ttnet_trace_id(device_id, aid)
+    if trace:
+        headers['x-tt-trace-id'] = trace
+    headers['User-Agent'] = user_agent
+    headers['Accept-Encoding'] = 'gzip, deflate, br'
+    signatures = {str(k).lower(): v for k, v in (signatures or {}).items()}
+    for name, wire in (('x-argus', 'X-Argus'), ('x-gorgon', 'X-Gorgon'), ('x-khronos', 'X-Khronos'), ('x-ladon', 'X-Ladon')):
+        if signatures.get(name):
+            headers[wire] = signatures[name]
+    return headers
+
+
 # The Webcast SDK uses a version series independent of the TikTok app.
 _IOS_WEBCAST_SDK_VERSIONS = {'46.5.0': '4560'}
 
@@ -281,9 +345,9 @@ class ClientImplementation:
                     'accept': 'application/json', 'accept-language': 'en-US',
                     'content-type': 'application/x-www-form-urlencoded; charset=UTF-8',
                     'sdk_aid': self.aid, 'X-SS-DP': self.aid}
-        return {
-            'user-agent': self.record.get('user_agent') or self._android_user_agent(),
-            'accept': 'application/json', 'accept-language': 'en-US',
-            'content-type': 'application/x-www-form-urlencoded; charset=UTF-8',
-            'sdk_aid': self.aid, 'X-SS-DP': self.aid,
-        }
+        # The rest is per request (android_request_headers): TTNet sends no Accept, Accept-Language
+        # or sdk_aid, and a Content-Type only with a body.
+        return {'user-agent': self.android_user_agent()}
+
+    def android_user_agent(self):
+        return self.record.get('user_agent') or self._android_user_agent()

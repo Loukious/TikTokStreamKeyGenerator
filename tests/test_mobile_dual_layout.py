@@ -165,7 +165,7 @@ class MobileDualTests(unittest.TestCase):
             self.assertEqual(signed['body'], send.call_args.kwargs['data'])
             self.assertEqual(signed['url'], send.call_args.kwargs['url'])
             self.assertIn('sessionid=fixture-cookie', signed['headers']['Cookie'])
-            self.assertEqual(send.call_args.kwargs['headers']['x-argus'], 'fixture')
+            self.assertEqual(send.call_args.kwargs['headers']['X-Argus'], 'fixture')
             self.assertEqual(hashlib.md5(signed['body']).hexdigest(), args.kwargs['headers']['x-ss-stub'])
             self.assertEqual(stream.client.record['request_params'], profile['request_params'])
 

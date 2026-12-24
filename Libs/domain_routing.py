@@ -50,17 +50,25 @@ def axios_query(params):
         for key, value in pairs if value is not None)
 
 
+def ttnet_trace_id(device_id, aid):
+    """TTNet's x-tt-trace-id, the same on Windows and Android; empty without a device ID."""
+    device = int(device_id) if str(device_id or "").isdigit() else 0
+    if not device:
+        return ""
+    # Time (ms, low 32 bits), "10", device ID, one varying byte and app ID, then the first half again.
+    trace = (f"{int(time.time() * 1000) & 0xffffffff:08x}10{device:016x}"
+             f"{secrets.randbits(8):02x}{int(aid):04x}")
+    return f"00-{trace}-{trace[:16]}-01"
+
+
 def studio_ttnet_headers(device_id, store_region_source=""):
     """What TikTok's network library (TTNet) adds to LIVE Studio's requests."""
     headers = {"accept-encoding": "gzip, deflate", "x-ss-dp": "8311"}
     if store_region_source:
         headers["x-tt-store-region-src"] = store_region_source
-    device = int(device_id) if str(device_id or "").isdigit() else 0
-    if device:
-        # Time (ms, low 32 bits), "10", device ID, one varying byte and app ID, then the first half again.
-        trace = (f"{int(time.time() * 1000) & 0xffffffff:08x}10{device:016x}"
-                 f"{secrets.randbits(8):02x}{8311:04x}")
-        headers["x-tt-trace-id"] = f"00-{trace}-{trace[:16]}-01"
+    trace = ttnet_trace_id(device_id, 8311)
+    if trace:
+        headers["x-tt-trace-id"] = trace
     return headers
 
 

@@ -1,4 +1,5 @@
 """What the GUI's requests look like on the wire, read by a local server."""
+import hashlib
 import json
 import re
 import tempfile
@@ -46,7 +47,8 @@ class WireTests(unittest.TestCase):
 
     def sign(self, timestamp, aid='8311', **options):
         self.signed.append(options)
-        return {'x-khronos': '1', 'x-ladon': 'l', 'x-argus': 'a'}
+        stub = {'x-ss-stub': hashlib.md5(options['body']).hexdigest()} if options.get('body') else {}
+        return {'x-khronos': '1', 'x-ladon': 'l', 'x-argus': 'a', **stub}
 
     def send(self, kind, record):
         directory = tempfile.TemporaryDirectory()
@@ -92,11 +94,42 @@ class WireTests(unittest.TestCase):
             self.assertLess(float(headers['webcast-ntp-t0']), 24 * 3600 * 1000)
 
     def test_mobile_requests_do_not_look_like_a_browser(self):
-        self.send('mobile', {**generate_mobile_device(), 'device_id': '7100000000000000003', 'install_id': '7100000000000000004'})
-        for index, (_, _, headers, _) in enumerate(self.requests):
-            headers = dict(headers)
+        record = {**generate_mobile_device(), 'device_id': '7100000000000000003', 'install_id': '7100000000000000004'}
+        record['fingerprint'] = {**record['fingerprint'], 'model': 'Pixel 8', 'resolution': '1080*2400'}
+        self.send('mobile', record)
+        for index, (method, target, pairs, body) in enumerate(self.requests):
+            headers = dict(pairs)
             self.assertFalse([name for name in headers if name.startswith('sec-ch-')])
             self.assertEqual(headers['cookie'], self.signed[index]['headers']['Cookie'])
+            # TikTok 48.2.4's TTNet: no Accept/Accept-Language/sdk_aid/LIVE Studio clock, Content-Type only with a body.
+            self.assertFalse({'accept', 'accept-language', 'sdk_aid', 'webcast-ntp-t0'} & set(headers))
+            self.assertEqual('content-type' in headers, method == 'POST')
+            if method == 'POST':
+                self.assertEqual(headers['x-ss-stub'], hashlib.md5(body).hexdigest().upper())
+            self.assertEqual({key: headers[key] for key in (
+                'x-bd-kmsv', 'x-tt-pba-encode', 'sdk-version', 'passport-sdk-version', 'oec-cs-si-a', 'oec-cs-sdk-version',
+                'oec-vc-sdk-version', 'x-vc-bdturing-sdk-version', 'x-tt-request-tag', 'rpc-persist-pyxis-policy-v-tnc',
+                'x-ss-dp', 'x-tt-store-region', 'x-tt-store-region-src')},
+                {'x-bd-kmsv': '0', 'x-tt-pba-encode': '4020', 'sdk-version': '2', 'passport-sdk-version': '1',
+                 'oec-cs-si-a': '2', 'oec-cs-sdk-version': 'v10.03.06-ov-android_V37', 'oec-vc-sdk-version': '3.2.4.i18n',
+                 'x-vc-bdturing-sdk-version': '2.4.4.i18n', 'x-tt-request-tag': 'n=0;nr=011;bg=0;rs=112;s=-1;p=0',
+                 'rpc-persist-pyxis-policy-v-tnc': '1', 'x-ss-dp': '1233', 'x-tt-store-region': 'tn',
+                 'x-tt-store-region-src': 'uid'})
+            self.assertRegex(headers['x-ss-req-ticket'], r'^\d{13}$')
+            trace = re.fullmatch(r'00-([0-9a-f]{8}10([0-9a-f]{16})[0-9a-f]{2}04d1)-([0-9a-f]{16})-01', headers['x-tt-trace-id'])
+            self.assertEqual(int(trace[2], 16), int(record['device_id']))
+            self.assertEqual(trace[3], trace[1][:16])
+            # The app's order (curl itself puts User-Agent, Accept-Encoding and Cookie first).
+            order = ['x-bd-kmsv', 'x-ss-req-ticket', 'x-tt-pba-encode', 'sdk-version', 'passport-sdk-version',
+                     'oec-cs-si-a', 'oec-cs-sdk-version', 'oec-vc-sdk-version', 'x-vc-bdturing-sdk-version',
+                     'x-tt-request-tag', 'content-type', 'x-ss-stub', 'x-tt-store-region', 'x-tt-store-region-src',
+                     'rpc-persist-pyxis-policy-v-tnc', 'x-ss-dp', 'x-tt-trace-id', 'x-argus', 'x-khronos', 'x-ladon']
+            names = [name for name, _ in pairs]
+            self.assertEqual([name for name in names if name in order], [name for name in order if name in names])
+            # Android's Uri.encode: "*" stays, a space is %20.
+            query = target.split('?', 1)[1]
+            self.assertIn('device_type=Pixel%208', query)
+            self.assertIn('resolution=1080*2400', query)
 
     def test_login_check_goes_through_chromium(self):
         with patch.object(gui.Stream, '__init__', return_value=None):

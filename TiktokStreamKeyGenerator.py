@@ -107,8 +107,9 @@ from Libs.device_gen import (
 from Libs.studio_release import fetch_live_studio_latest_version, studio_webcast_sdk_version
 from Libs.signing_backend import signature_headers, is_development
 from Libs.ios_device_gen import register_ios_device_identifiers
-from Libs.client_profiles import (ClientImplementation, MOBILE_PLATFORMS, device_records,
-                                  mobile_record_defaults, normalize_device_type, switch_mobile_platform)
+from Libs.client_profiles import (ClientImplementation, MOBILE_PLATFORMS, android_query, android_request_headers,
+                                  device_records, mobile_platform, mobile_record_defaults, normalize_device_type,
+                                  switch_mobile_platform)
 from Libs.mobile_requests import create_room_form, MOBILE_BROADCAST_MODES, MOBILE_ORIENTATIONS
 from Libs.live_settings import CONTENT_DISCLOSURES, LiveSettings
 from Libs.desktop_tns import DesktopTnsReporter, relay_has_video, session_cookie
@@ -712,8 +713,10 @@ class Stream:
 
     def _apply_live_studio_headers(self):
         if self.client.kind == 'mobile':
+            android = mobile_platform(self.client.record) == 'android'
             for key in list(self.s.headers):
-                if key.lower().startswith(('sec-ch-', 'sec-fetch-')):
+                if key.lower().startswith(('sec-ch-', 'sec-fetch-')) or (android and key.lower() in (
+                        'accept', 'accept-language', 'content-type', 'sdk_aid', 'x-ss-dp')):
                     self.s.headers.pop(key, None)
             self.s.headers.update(self.client.mobile_headers())
             return self.client.record['app_version'], ''
@@ -961,6 +964,44 @@ class Stream:
             **({"allow_redirects": False} if not retry else {}),
         )
 
+    def _android_request(self, method, url, params, data, files, caller_headers):
+        """Serialize, sign and order an Android request as TikTok 48.2.4's network stack sends it.
+
+        Returns the final URL, the exact body and the ordered headers.
+        """
+        caller = requests.structures.CaseInsensitiveDict(caller_headers)
+        # Not sent by the Android app (webcast-ntp-t0 is LIVE Studio's), or set below.
+        for key in ('webcast-ntp-t0', 'x-argus', 'x-gorgon', 'x-khronos', 'x-ladon', 'x-ss-stub', 'user-agent',
+                    'accept', 'accept-language', 'accept-encoding', 'sdk_aid', 'x-ss-dp', 'cookie', 'x-tt-trace-id'):
+            caller.pop(key, None)
+        content_type = caller.pop('content-type', None)
+        store_region = caller.pop('x-tt-store-region', '')
+        store_region_src = caller.pop('x-tt-store-region-src', '') or (
+            self._cookie_value('store-country-code-src') if store_region else '')
+        prepared = requests.Request(method, url, data=data, files=files,
+                                    headers={'content-type': content_type} if content_type else {}).prepare()
+        body = prepared.body
+        if isinstance(body, str):
+            body = body.encode('utf-8')
+        elif body is not None and not isinstance(body, bytes):
+            raise TypeError('Mobile signing requires serialized request bytes')
+        # TTNet sends a Content-Type only with a body.
+        content_type = (prepared.headers.get('content-type') or content_type) if body or method == 'POST' else None
+        query = android_query(params or {})
+        if query:
+            url = url + ('&' if '?' in url else '?') + query
+        prepared.url = url
+        jar = getattr(self.s.cookies, 'jar', self.s.cookies)
+        values = dict(aid=self.client.aid, device_id=self.client.record.get('device_id', ''),
+                      user_agent=self.client.android_user_agent(),
+                      cookie=requests.cookies.get_cookie_header(jar, prepared) or '',
+                      content_type=content_type, extra=dict(caller), store_region=store_region,
+                      store_region_src=store_region_src, ticket_ms=int(time.time() * 1000))
+        signed = self.client.signature_headers(get_synced_unix_seconds(), url=url,
+                                               headers=android_request_headers(**values), body=body)
+        signed = {str(key).lower(): value for key, value in (signed or {}).items()}
+        return url, body, android_request_headers(**values, stub=signed.get('x-ss-stub'), signatures=signed)
+
     def _request_json(
         self,
         method,
@@ -1010,6 +1051,10 @@ class Stream:
                 if common.get('os_version'):
                     params['os_version'] = common['os_version']
             self._apply_live_studio_headers()
+        if mobile and common['device_platform'] == 'android':
+            url, data, request_headers = self._android_request(method, url, params, data, files, request_headers)
+            params, files = None, None
+        elif mobile:
             request_headers = dict(requests.structures.CaseInsensitiveDict(
                 {**dict(self.s.headers), **request_headers}))
             # Strip any signatures/stubs from earlier requests before serializing.

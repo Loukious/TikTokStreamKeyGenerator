@@ -30,6 +30,9 @@ BUILTIN_ANDROID = {
     'applog_git_hash': '2830775',
     'applog_sdk_version': '2.5.14.9',
     'applog_sdk_version_code': 205140990,
+    'oec_cs_sdk_version': 'v10.03.06-ov-android_V37',
+    'oec_vc_sdk_version': '3.2.4.i18n',
+    'bdturing_sdk_version': '2.4.4.i18n',
 }
 BUILTIN_IOS = {'app_version': '46.5.0', 'webcast_sdk_version': '4560', 'header_sdk_version': 'v05.02.09-ov-iOS'}
 
@@ -45,7 +48,8 @@ _EARLIER_APPLOG = ('43cd1bf', '2.5.14.6', 205140690)
 _FILE = 'client_versions.json'
 _STRING_KEYS = ('app_version', 'version_code', 'manifest_version_code', 'update_version_code', 'ttnet_version',
                 'cronet_version', 'cronet_user_agent', 'webcast_sdk_version', 'effect_sdk_version',
-                'header_sdk_version', 'media_sdk_version', 'applog_git_hash', 'applog_sdk_version')
+                'header_sdk_version', 'media_sdk_version', 'applog_git_hash', 'applog_sdk_version',
+                'oec_cs_sdk_version', 'oec_vc_sdk_version', 'bdturing_sdk_version')
 
 _lock = threading.Lock()
 _state = None
