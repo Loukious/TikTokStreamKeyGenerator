@@ -111,7 +111,8 @@ from Libs.client_profiles import (ClientImplementation, MOBILE_PLATFORMS, androi
                                   android_request_headers,
                                   device_records, mobile_platform, mobile_record_defaults, normalize_device_type,
                                   switch_mobile_platform)
-from Libs.mobile_requests import create_room_form, MOBILE_BROADCAST_MODES, MOBILE_ORIENTATIONS
+from Libs.mobile_requests import (anchor_ping_form, create_room_form, java_hashmap_order, new_go_live_session_id,
+                                  MOBILE_BROADCAST_MODES, MOBILE_ORIENTATIONS)
 from Libs.live_settings import CONTENT_DISCLOSURES, LiveSettings
 from Libs.desktop_tns import DesktopTnsReporter, relay_has_video, session_cookie
 from Libs.live_management import LiveManagement
@@ -222,6 +223,22 @@ ANCHOR_STATUS_FINISH = 4
 PING_ANCHOR_TIMEOUT_SECONDS = 2.5
 ROOM_HAS_FINISHED_CODES = {"30003", "30003001"}
 ROOM_IS_LIVING_CODE = "4003150"
+# Android go-live session IDs per room this run (the app keeps one from create to finish).
+_GO_LIVE_SESSIONS = {}
+# Rooms whose push start (stream_status 1) was reported this run.
+_STREAM_STATUS_STARTED = set()
+
+
+def _remember_go_live_session(room_id, session_id):
+    if room_id and session_id:
+        _GO_LIVE_SESSIONS[str(room_id)] = session_id
+
+
+def _go_live_session(room_id):
+    """The room's go-live session ID; a resumed room (created before this run) gets a new one."""
+    return _GO_LIVE_SESSIONS.setdefault(str(room_id), new_go_live_session_id())
+
+
 # Android activations this run, per device ID: when last attempted and whether one succeeded.
 _ANDROID_ACTIVATIONS = {}
 _ANDROID_ACTIVATION_LOCK = threading.Lock()
@@ -974,6 +991,9 @@ class Stream:
             **({"allow_redirects": False} if not retry else {}),
         )
 
+    def _is_android(self):
+        return self.client.kind == 'mobile' and mobile_platform(self.client.record) == 'android'
+
     def _activate_android(self):
         """Activate the Android installation as TikTok 48.2.4 does at each start (app_alert_check).
 
@@ -1344,6 +1364,11 @@ class Stream:
 
         if mobile_dual:
             params = dual_create_params(params)
+        go_live_session_id = ''
+        if self._is_android():
+            # The app makes its go-live session ID at create and sends it with every anchor ping.
+            go_live_session_id = new_go_live_session_id()
+            data = java_hashmap_order({**data, 'go_live_session_id': go_live_session_id})
 
         timestamp = get_synced_unix_seconds()
         body_encoded = _encode_form_body(data)
@@ -1390,6 +1415,7 @@ class Stream:
                     message += ' The new room was ended before either proxy started.'
                 raise RuntimeError(message)
             self.multiStreamId = secondary_stream_id(room)
+            _remember_go_live_session(self.roomId, go_live_session_id)
             self._check_created_live_settings(room, live_settings, previous_room_id,
                 device_id=device_id, install_id=install_id, priority_region=priority_region)
             self.live_webcast_url = self._webcast_dns_fallback_url or base_url
@@ -1398,6 +1424,7 @@ class Stream:
         try:
             if not self._apply_room_info(streamInfo["data"], require_stream_url=True):
                 raise KeyError("stream_url")
+            _remember_go_live_session(self.roomId, go_live_session_id)
             self._check_created_live_settings(streamInfo['data'], live_settings, previous_room_id,
                 device_id=device_id, install_id=install_id, priority_region=priority_region)
             self.live_webcast_url = self._webcast_dns_fallback_url or base_url
@@ -1553,10 +1580,16 @@ class Stream:
             "room_id": room_id,
             "stream_id": stream_id,
         }
+        android = self._is_android()
         body_encoded = _encode_form_body(data)
         x_ss_stub = _make_x_ss_stub(body_encoded)
         streamInfo = None
         for _ in range(max(1, int(repeat))):
+            if android:
+                # TikTok 48.3.3's own ping form, with its go-live session and a fresh request time.
+                body_encoded = _encode_form_body(anchor_ping_form(
+                    room_id=room_id, stream_id=stream_id, status=status, go_live_session_id=_go_live_session(room_id)))
+                x_ss_stub = _make_x_ss_stub(body_encoded)
             request_headers = {
                 "content-type": "application/x-www-form-urlencoded; charset=UTF-8",
                 "x-ss-stub": x_ss_stub,
@@ -1600,7 +1633,23 @@ class Stream:
                     timeout=PING_ANCHOR_TIMEOUT_SECONDS,
                 )
 
+        if android and status == ANCHOR_STATUS_LIVING and room_id not in _STREAM_STATUS_STARTED:
+            # The app reports the push as started (stream_status 1) after its first ping.
+            _STREAM_STATUS_STARTED.add(room_id)
+            self._send_stream_status(1, room_id=room_id, stream_id=stream_id, device_id=device_id,
+                                     install_id=install_id, priority_region=priority_region)
         return streamInfo
+
+    def _send_stream_status(self, status, *, room_id, stream_id, device_id="", install_id="", priority_region=""):
+        """GET /webcast/room/stream_status/ as the Android app sends it (1 = pushing, 3 = ended)."""
+        params = self._studio_params(device_id=device_id, install_id=install_id, priority_region=priority_region)
+        params.update(room_id=str(room_id), status=str(status), stream_id=str(stream_id),
+                      timestamp=str(int(time.time() * 1000)))
+        try:
+            self._signed_get_json(self.getServerUrl() + "webcast/room/stream_status/", params=params,
+                                  priority_region=priority_region, timeout=10)
+        except Exception as exc:
+            print(f"Stream status report failed: {type(exc).__name__}")
 
     def anchorHeartbeat(self, status, device_id="", install_id="", priority_region="", room_id="", stream_id="", action="Anchor heartbeat"):
         streamInfo = self._pingAnchorStatus(
@@ -1716,10 +1765,14 @@ class Stream:
             priority_region=priority_region,
             room_id=room_id,
             stream_id=stream_id,
-            repeat=2 if self.client.kind == "mobile" else 1,
+            # The Android app sends one finish ping (iOS keeps the earlier two).
+            repeat=2 if self.client.kind == "mobile" and not self._is_android() else 1,
         )
 
         _raise_for_webcast_error(streamInfo, "End stream")
+        if self._is_android():
+            self._send_stream_status(3, room_id=room_id, stream_id=stream_id, device_id=device_id,
+                                     install_id=install_id, priority_region=priority_region)
 
         return True
 
@@ -6430,6 +6483,10 @@ class StreamKeyGeneratorWindow(AccentWindow):
             and self.anchor_ping_status not in (ANCHOR_STATUS_DEFAULT, ANCHOR_STATUS_FINISH)
         )
         if should_run:
+            # TikTok 48.3.3 heartbeats every 30 s (over its LIVE websocket); LIVE Studio pings every 5 s.
+            interval = 30000 if self._android_selected() else 5000
+            if self.anchor_heartbeat_timer.interval() != interval:
+                self.anchor_heartbeat_timer.setInterval(interval)
             if not self.anchor_heartbeat_timer.isActive():
                 self.anchor_heartbeat_timer.start()
         else:
@@ -6571,7 +6628,14 @@ class StreamKeyGeneratorWindow(AccentWindow):
                 # callback must not notify again. Uses Qt on every platform.
                 QApplication.beep()
 
+    def _android_selected(self):
+        return (self.device_type == 'mobile'
+                and self.devices.get('mobile', {}).get('mobile_platform', 'android') == 'android')
+
     def start_anchor_ping_loop(self, status=ANCHOR_STATUS_PREPARE, send_immediately=True):
+        if self._android_selected() and status == ANCHOR_STATUS_PREPARE:
+            # The Android app's first anchor ping already says living (status 2); there is no prepare state.
+            status = ANCHOR_STATUS_LIVING
         self.anchor_ping_status = status
         self.anchor_heartbeat_error_count = 0
         self.sync_anchor_heartbeat_timer()

@@ -11,6 +11,46 @@ from Libs.client_profiles import mobile_platform
 
 # X.0gFM.LJII maps GameLandScapeOrientationChannel to 2 when true, else 1;
 # X.0gEE.LIZIZ sends that value as the screen-record orientation.
+def java_hashmap_order(fields):
+    """The fields in a Java HashMap's iteration order, the order TikTok's Android forms are sent in.
+
+    The app fills a HashMap and sends its entries; that order depends only on the keys (String.hashCode,
+    HashMap's table size), with insertion order within a bucket. Checked against the app's own ping form.
+    """
+    def java_hash(text):
+        value = 0
+        for char in text:
+            value = (31 * value + ord(char)) & 0xffffffff
+        return value
+    keys = list(fields)
+    size = 16
+    while len(keys) > size * 3 // 4:
+        size *= 2
+    position = {key: index for index, key in enumerate(keys)}
+    bucket = {key: (java_hash(key) ^ (java_hash(key) >> 16)) & (size - 1) for key in keys}
+    return {key: fields[key] for key in sorted(keys, key=lambda key: (bucket[key], position[key]))}
+
+
+def new_go_live_session_id(now_ms=None):
+    """The app's go-live session ID (C0gD0): "goLiveSession_<uuid>_<ms>_<0..99>", made when going live."""
+    import secrets
+    import uuid
+    now_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    return f'goLiveSession_{uuid.uuid4()}_{now_ms}_{secrets.randbelow(100)}'
+
+
+def anchor_ping_form(*, room_id, stream_id, status, go_live_session_id, now_ms=None):
+    """TikTok 48.3.3's HTTP anchor ping (start and finish): its fields, values and HashMap order."""
+    now_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    fields = {'room_id': str(room_id), 'status': str(status), 'stream_id': str(stream_id),
+              # reason_no 1 = ended by the anchor (the finish's default); bit_rate is 0 without push stats.
+              'reason_no': '1' if str(status) == '4' else '0', 'bit_rate': '0', 'report_mode': '0',
+              'request_time_ms': str(now_ms)}
+    if go_live_session_id:
+        fields['go_live_session_id'] = go_live_session_id
+    return java_hashmap_order(fields)
+
+
 MOBILE_BROADCAST_MODES = (('Camera LIVE', 'video'), ('Mobile gaming (screen capture)', 'screen_record'))
 MOBILE_ORIENTATIONS = (('Portrait', '1'), ('Landscape', '2'))
 
@@ -76,4 +116,6 @@ def create_room_form(record, *, title, hashtag_id, game_tag_id='0', gen_replay=T
                     live_type_str='screen_share' if record.get('broadcast_type') == 'screen_record' else 'video_live',
                     timestamp=f'{now_ms:.6f}', expected_start_time=str(int(now_ms)))
         form.pop('live_mode', None)
-    return form
+        return form
+    # Android builds the create form in a HashMap too.
+    return java_hashmap_order(form)
