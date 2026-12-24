@@ -164,6 +164,26 @@ def _exchange(record, exchange, token, user_agent, http_post):
     return post_sdk_exchange({**base, 'sdk_exchange': opened})
 
 
+def dsign_body(record):
+    """The device-guard sign-up's JSON text (TikTok 48.3.3's POST /service/2/dsign/), from the API.
+
+    Its /data inode numbers and directory times are generated per device by the API (a PC has no phone
+    file system); every other value comes from the profile and the saved device state.
+    """
+    from Libs.signers import post_sdk_exchange
+    device_id = str(record['device_id'])
+    request = {'exchange': 'dsign', 'device': _device(record)}
+    with _lock:
+        saved_state = _session(device_id)['device_state']
+    if saved_state:
+        request['device_state'] = saved_state
+    prepared = post_sdk_exchange({'implementation': 'mobile', 'sdk_exchange': request})
+    body = prepared.get('body') if isinstance(prepared, dict) else None
+    if not isinstance(body, str) or not body.startswith('{'):
+        raise RuntimeError('The signing API returned no dsign body')
+    return body
+
+
 def _default_post(url, headers, body):
     from curl_cffi import requests
     response = requests.post(url, headers=headers, data=body, timeout=15, impersonate='chrome',

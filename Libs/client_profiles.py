@@ -66,12 +66,14 @@ def android_cdn_headers(*, device_id, user_agent, aid='1233'):
 
 def android_request_headers(*, aid, device_id, user_agent, cookie='', content_type=None, extra=None,
                             store_region='', store_region_src='', ticket_ms=None, stub=None, signatures=None,
-                            passport=None):
+                            passport=None, content_encoding=None, lead=None):
     """An Android app request's headers in the order TTNet sends them.
 
     Signatures go last as X-Argus, X-Gorgon, X-Khronos, X-Ladon; the body's X-SS-STUB follows Content-Type.
     passport: TokenFactory's ordered headers (Libs.passport_token.request_headers); by default only its
-    sdk-version and passport-sdk-version.
+    sdk-version and passport-sdk-version. content_encoding: TTNet's x-bd-content-encoding for a body it
+    compressed (after X-SS-STUB). lead: names that come first, in that order, for a request whose own
+    headers TTNet places ahead of its common ones (the dsign sign-up).
     """
     import time
     from Libs.domain_routing import ttnet_trace_id
@@ -98,6 +100,8 @@ def android_request_headers(*, aid, device_id, user_agent, cookie='', content_ty
         headers['Content-Type'] = content_type
         if stub:
             headers['X-SS-STUB'] = str(stub).upper()   # the app writes the body's MD5 in capitals
+        if content_encoding:
+            headers['x-bd-content-encoding'] = content_encoding
     if store_region:
         headers['x-tt-store-region'] = store_region
         if store_region_src:
@@ -113,7 +117,17 @@ def android_request_headers(*, aid, device_id, user_agent, cookie='', content_ty
     for name, wire in (('x-argus', 'X-Argus'), ('x-gorgon', 'X-Gorgon'), ('x-khronos', 'X-Khronos'), ('x-ladon', 'X-Ladon')):
         if signatures.get(name):
             headers[wire] = signatures[name]
+    if lead:
+        first = {name: headers[name] for name in lead if name in headers}
+        headers = {**first, **{name: value for name, value in headers.items() if name not in first}}
     return headers
+
+
+# The dsign sign-up as TikTok 48.3.3 sends it (captured): its own headers ahead of TTNet's common ones.
+DSIGN_HEADER_LEAD = ('Cookie', 'x-tt-request-tag', 'tt-ticket-guard-public-key', 'x-bd-kmsv', 'X-SS-REQ-TICKET',
+                     'tt-device-guard-iteration-version', 'x-tt-pba-encode', 'sdk-version', 'X-Tt-Token',
+                     'passport-sdk-version', 'oec-cs-si-a', 'oec-cs-sdk-version', 'oec-vc-sdk-version',
+                     'x-vc-bdturing-sdk-version', 'Content-Type', 'X-SS-STUB', 'x-bd-content-encoding')
 
 
 # The common parameters TikTok 48.3.3 appends to an Android webcast request, in its order, after the

@@ -11,9 +11,15 @@ The token comes from the token beat (GET /passport/token/beat/v2/), which the ap
 (scene=boot) and every 10 minutes (scene=polling) for any logged-in account, and from any response that
 carries X-Tt-Token. The token belongs to the login session; a different sessionid drops it.
 
+Device guard (bdinstall's BDDeviceTokenInterceptor): once per install the app signs up for a device token
+(POST /service/2/dsign/, Libs.sdk_session.dsign_body) and then sends it on every /passport/ request, signed
+with the same key: tt-device-guard-iteration-version 1 and tt-device-guard-client-data. When TikTok answers
+with one of the app's retry codes in tt-device-guard-result, the token is dropped and a new one requested
+after 300 seconds, as the app does.
+
 State per device: passport_tokens.json next to config.json, like the app's own storage. It holds the
-ticket-guard private key, the token, a short hash of the session it belongs to and whether the device's
-first beat happened.
+ticket-guard private key, the token, a short hash of the session it belongs to, whether the device's
+first beat happened, and the device token with the public key it was issued for.
 """
 import base64
 import hashlib
@@ -49,9 +55,15 @@ GUARD_LIVE_PATHS = frozenset((
     '/webcast/user/relation/update/', '/webcast/wallet_api/diamond_buy/', '/webcast/wallet_api/diamond_buy_external/',
     '/webcast/wallet_api/diamond_exchange/', '/webcast/wallet_api_tiktok/withdraw/get_withdraw_version/'))
 
+DSIGN_PATH = '/service/2/dsign/'
+DSIGN_REST_SECONDS = 300
+DSIGN_RETRY_CODES = frozenset((1003, 1103, 1202, 1203, 1204, 1005))   # the app's retry_error_codes
+DEVICE_GUARD_EXCLUDED = frozenset(('/passport/popup/configuration/',))
+_dsign_attempts = {}   # device -> monotonic time of this run's last sign-up attempt
 _lock = threading.Lock()
 _cache = None
 beats_enabled = True   # the offline tests switch the beat off
+signups_enabled = True  # ... and the device-guard sign-up
 _beats = {}          # (device, session) -> monotonic time of this run's last beat
 
 
@@ -163,6 +175,56 @@ def gson_json(data):
     return text
 
 
+def org_json(data):
+    """JSON as Android's org.json writes it: compact, '/' escaped as '\\/'."""
+    return json.dumps(data, separators=(',', ':'), ensure_ascii=False).replace('/', '\\/')
+
+
+def device_token(device_id):
+    """(device_token, dtoken_sign) issued for this device's current key, else ('', '')."""
+    key = public_key(device_id)
+    with _lock:
+        entry = _devices().get(str(device_id)) or {}
+        if entry.get('device_token') and entry.get('device_token_key') == key:
+            return str(entry['device_token']), str(entry.get('dtoken_sign') or '')
+    return '', ''
+
+
+def store_device_token(device_id, token, sign):
+    key = public_key(device_id)
+    with _lock:
+        entry = _entry(device_id)
+        entry.update(device_token=str(token), dtoken_sign=str(sign), device_token_key=key)
+        _save()
+
+
+def dsign_due(device_id):
+    """True when the device has no device token and no sign-up was tried in the last 300 seconds; marks it tried."""
+    if not signups_enabled or device_token(device_id)[0]:
+        return False
+    with _lock:
+        last = _dsign_attempts.get(str(device_id))
+        now = time.monotonic()
+        if last is not None and now - last < DSIGN_REST_SECONDS:
+            return False
+        _dsign_attempts[str(device_id)] = now
+    return True
+
+
+def device_client_data(device_id, path, timestamp):
+    """tt-device-guard-client-data: Base64 of the org.json object the app builds, signed with the device key."""
+    from Crypto.Hash import SHA256
+    from Crypto.Signature import DSS
+    token, sign = device_token(device_id)
+    with _lock:
+        key = _key(device_id)
+    content = f'device_token={token}&path={path}&timestamp={int(timestamp)}'.encode()
+    signature = base64.b64encode(DSS.new(key, 'fips-186-3', encoding='der').sign(SHA256.new(content))).decode()
+    data = {'device_token': token, 'timestamp': int(timestamp), 'req_content': 'device_token,path,timestamp',
+            'dtoken_sign': sign, 'dreq_sign': signature}
+    return base64.b64encode(org_json(data).encode()).decode()
+
+
 def request_headers(device_id, sessionid, url, timestamp):
     """TokenFactory's headers for one request, in the order TTNet sends them (its HashMap's order).
 
@@ -188,7 +250,12 @@ def request_headers(device_id, sessionid, url, timestamp):
         fields.update({'tt-ticket-guard-version': '3', 'tt-ticket-guard-iteration-version': '0',
                        'tt-ticket-guard-public-key': provider.get('tt-ticket-guard-public-key') or public_key(device_id),
                        'tt-ticket-guard-client-data': client_data(device_id, held, path, timestamp)})
-    return [(name, fields[name]) for name in java_hashmap_order(fields)]
+    ordered = [(name, fields[name]) for name in java_hashmap_order(fields)]
+    if path.startswith('/passport/') and (path if path.endswith('/') else path + '/') not in DEVICE_GUARD_EXCLUDED:
+        # BDDeviceTokenInterceptor adds these after TokenFactory's (its public key is already there).
+        ordered += [('tt-device-guard-iteration-version', '1'),
+                    ('tt-device-guard-client-data', device_client_data(device_id, path, int(time.time())))]
+    return ordered
 
 
 def observe(device_id, sessionid, url, response_headers):
@@ -199,12 +266,20 @@ def observe(device_id, sessionid, url, response_headers):
         items = list((response_headers or {}).items())
     except (AttributeError, TypeError):
         return
-    value = ''
+    value, guard = '', ''
     for name, item in items:
         if str(name).lower() == 'x-tt-token':
             value = str(item or '')
+        elif str(name).lower() == 'tt-device-guard-result':
+            guard = str(item or '').strip()
     if value:
         store_token(device_id, sessionid, value)
+    if guard.isdigit() and int(guard) in DSIGN_RETRY_CODES:
+        with _lock:
+            entry = _entry(device_id)
+            if entry.pop('device_token', None) is not None:
+                entry.pop('dtoken_sign', None)
+                _save()
 
 
 def beat_due(device_id, sessionid):
@@ -246,3 +321,4 @@ def reset():
     with _lock:
         _cache = None
         _beats.clear()
+        _dsign_attempts.clear()

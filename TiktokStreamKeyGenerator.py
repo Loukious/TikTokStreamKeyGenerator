@@ -109,7 +109,7 @@ from Libs.studio_release import fetch_live_studio_latest_version, studio_webcast
 from Libs.signing_backend import signature_headers, is_development
 from Libs.ios_device_gen import register_ios_device_identifiers
 from Libs import passport_token
-from Libs.client_profiles import (ANDROID_WEBCAST_ONLY_PARAMS, ClientImplementation, MOBILE_PLATFORMS, android_param_order, android_query,
+from Libs.client_profiles import (ANDROID_WEBCAST_ONLY_PARAMS, DSIGN_HEADER_LEAD, ClientImplementation, MOBILE_PLATFORMS, android_param_order, android_query,
                                   android_request_headers,
                                   device_records, mobile_platform, mobile_record_defaults, normalize_device_type,
                                   switch_mobile_platform)
@@ -539,6 +539,24 @@ def _encode_multipart_form_data(fields, files, boundary=None):
     chunks.append(f"--{boundary}--\r\n".encode("utf-8"))
     return boundary, b"".join(chunks)
 
+
+
+def _java_gzip(data):
+    """gzip as Java's GZIPOutputStream writes it (no name, time 0, OS 0)."""
+    import gzip as _gzip
+    out = _gzip.compress(data, compresslevel=6, mtime=0)
+    return out[:9] + b'\x00' + out[10:]
+
+
+def device_guard_server_data(value):
+    """tt-device-guard-server-data: Base64 JSON {device_token, dtoken_sign}, or None."""
+    try:
+        data = json.loads(base64.b64decode(str(value or '')))
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(data, dict) or not data.get('device_token') or not data.get('dtoken_sign'):
+        return None
+    return {'device_token': str(data['device_token']), 'dtoken_sign': str(data['dtoken_sign'])}
 
 class Stream:
     def __init__(self, cookies_path=None, *, device_type=None, device_profile=None):
@@ -1044,6 +1062,9 @@ class Stream:
                     'accept', 'accept-language', 'accept-encoding', 'sdk_aid', 'x-ss-dp', 'cookie', 'x-tt-trace-id'):
             caller.pop(key, None)
         content_type = caller.pop('content-type', None)
+        # TTNet's body compression: the stub and signatures cover the JSON, the wire carries it gzipped.
+        content_encoding = caller.pop('x-bd-content-encoding', None)
+        lead = DSIGN_HEADER_LEAD if urllib.parse.urlsplit(url).path == passport_token.DSIGN_PATH else None
         store_region = caller.pop('x-tt-store-region', '')
         store_region_src = caller.pop('x-tt-store-region-src', '') or (
             self._cookie_value('store-country-code-src') if store_region else '')
@@ -1068,10 +1089,13 @@ class Stream:
                       content_type=content_type, extra=dict(caller), store_region=store_region,
                       store_region_src=store_region_src, ticket_ms=int(time.time() * 1000),
                       passport=passport_token.request_headers(device_id, self._cookie_value('sessionid'), url,
-                                                              get_synced_unix_seconds()))
+                                                              get_synced_unix_seconds()),
+                      content_encoding=content_encoding, lead=lead)
         signed = self.client.signature_headers(get_synced_unix_seconds(), url=url,
                                                headers=android_request_headers(**values), body=body)
         signed = {str(key).lower(): value for key, value in (signed or {}).items()}
+        if content_encoding == 'gzip' and body:
+            body = _java_gzip(body)
         return url, body, android_request_headers(**values, stub=signed.get('x-ss-stub'), signatures=signed)
 
     def _android_response(self, url, response):
@@ -1081,6 +1105,37 @@ class Stream:
                                    response.headers)
         except Exception as exc:
             print(f"Passport token not kept: {type(exc).__name__}")
+
+    def _device_guard_signup(self):
+        """The app's device-guard sign-up (POST /service/2/dsign/), once per device, before its passport requests."""
+        record = self.client.record
+        device_id = str(record.get('device_id') or '')
+        if not device_id or not record.get('install_id') or not passport_token.dsign_due(device_id):
+            return
+        from Libs import sdk_session
+        try:
+            body = sdk_session.dsign_body(record).encode('utf-8')
+            host = resolve_host('log-va.tiktokv.com', self.s) or 'log-va.tiktokv.com'
+            self._in_device_signup = True
+            try:
+                payload = self._request_json(
+                    'POST', f'https://{host}{passport_token.DSIGN_PATH}',
+                    params={'from': 'normal', 'from_error': 'normal'}, data=body, timeout=15,
+                    headers={'content-type': 'application/json; charset=utf-8',
+                             'x-tt-request-tag': 'n=1;nr=011;bg=0;rs=112;t=0;s=-1;p=0',
+                             'tt-ticket-guard-public-key': passport_token.public_key(device_id),
+                             'tt-device-guard-iteration-version': '1', 'x-bd-content-encoding': 'gzip'})
+            finally:
+                self._in_device_signup = False
+            issued = None
+            if isinstance(payload, dict) and payload.get('message') == 'success':
+                issued = device_guard_server_data(payload.get('tt-device-guard-server-data'))
+            if issued:
+                passport_token.store_device_token(device_id, issued['device_token'], issued['dtoken_sign'])
+            else:
+                print('Device-guard sign-up was not confirmed')
+        except Exception as exc:
+            print(f"Device-guard sign-up failed: {type(exc).__name__}")
 
     def _passport_beat(self):
         """The app's token beat: at the start of a run, then every 10 minutes while requests go out."""
@@ -1150,7 +1205,9 @@ class Stream:
             self._apply_live_studio_headers()
         if mobile and common['device_platform'] == 'android':
             self._activate_android()
-            self._passport_beat()
+            if not getattr(self, '_in_device_signup', False):
+                self._device_guard_signup()
+                self._passport_beat()
             url, data, request_headers = self._android_request(method, url, android_param_order(params), data, files,
                                                                request_headers)
             params, files = None, None

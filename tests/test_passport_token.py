@@ -38,7 +38,8 @@ class PassportTokenTests(unittest.TestCase):
         # Java HashMap order: the phone's captured order of these names.
         self.assertEqual([name for name, _ in headers],
                          ['tt-ticket-guard-public-key', 'sdk-version', 'tt-ticket-guard-iteration-version',
-                          'tt-ticket-guard-version', 'passport-sdk-settings', 'passport-sdk-sign', 'passport-sdk-version'])
+                          'tt-ticket-guard-version', 'passport-sdk-settings', 'passport-sdk-sign', 'passport-sdk-version',
+                          'tt-device-guard-iteration-version', 'tt-device-guard-client-data'])
         values = dict(headers)
         self.assertEqual((values['passport-sdk-settings'], values['passport-sdk-sign'], values['tt-ticket-guard-version'],
                           values['tt-ticket-guard-iteration-version']), ('x-tt-token', 'x-tt-token', '3', '0'))
@@ -96,6 +97,37 @@ class PassportTokenTests(unittest.TestCase):
             pt.reset()   # a new run: the stored first beat stays done
             self.assertEqual(pt.beat_due(DEVICE, 's'), {'scene': 'boot', 'first_beat': 'false'})
 
+    def test_passport_paths_carry_device_guard_data(self):
+        beat = pt.request_headers(DEVICE, 's', 'https://api-va.tiktokv.com/passport/token/beat/v2/', 1)
+        names = [name for name, _ in beat]
+        self.assertEqual(names[-3:], ['passport-sdk-version', 'tt-device-guard-iteration-version', 'tt-device-guard-client-data'])
+        self.assertEqual(names.count('tt-ticket-guard-public-key'), 1)
+        raw = base64.b64decode(dict(beat)['tt-device-guard-client-data'])
+        data = json.loads(raw)
+        self.assertEqual(list(data), ['device_token', 'timestamp', 'req_content', 'dtoken_sign', 'dreq_sign'])
+        self.assertEqual((data['device_token'], data['dtoken_sign']), ('', ''))   # before the sign-up, as the app sends it
+        pt.store_device_token(DEVICE, '1|{"aid":1233,"did":"x"}', 'sig/+=')
+        beat = dict(pt.request_headers(DEVICE, 's', 'https://api-va.tiktokv.com/passport/token/beat/v2/', 1))
+        raw = base64.b64decode(beat['tt-device-guard-client-data'])
+        self.assertIn(b'"device_token":"1|{\\"aid\\":1233,\\"did\\":\\"x\\"}"', raw)   # org.json escapes
+        self.assertIn(b'"dtoken_sign":"sig\\/+="', raw)
+        data = json.loads(raw)
+        key = ECC.import_key(base64.b64decode(beat['tt-ticket-guard-public-key']), curve_name='P-256')
+        DSS.new(key, 'fips-186-3', encoding='der').verify(
+            SHA256.new(f'device_token={data["device_token"]}&path=/passport/token/beat/v2/&timestamp={data["timestamp"]}'.encode()),
+            base64.b64decode(data['dreq_sign']))
+        self.assertNotIn('tt-device-guard-client-data',
+                         dict(pt.request_headers(DEVICE, 's', 'https://api16-normal-useast5.tiktokv.us/passport/popup/configuration/', 1)))
+        self.assertNotIn('tt-device-guard-client-data',
+                         dict(pt.request_headers(DEVICE, 's', 'https://api16-normal-useast5.tiktokv.us/webcast/room/create/', 1)))
+        # A retry code drops the token; a new sign-up follows after the app's pause.
+        patcher = patch.object(pt, 'signups_enabled', True); patcher.start(); self.addCleanup(patcher.stop)
+        self.assertFalse(pt.dsign_due(DEVICE))
+        pt.observe(DEVICE, 's', 'https://api-va.tiktokv.com/passport/token/beat/v2/', {'tt-device-guard-result': '1003'})
+        self.assertEqual(pt.device_token(DEVICE), ('', ''))
+        self.assertTrue(pt.dsign_due(DEVICE))
+        self.assertFalse(pt.dsign_due(DEVICE))
+
     def test_an_expired_session_drops_its_token(self):
         pt.store_token(DEVICE, 's', 'token-value')
         pt.beat_done(DEVICE, 's', {'data': {'name': 'session_expired', 'error_code': 5}, 'message': 'error'})
@@ -116,25 +148,44 @@ class AndroidRequestTests(unittest.TestCase):
         with open(self.cookies, 'w') as file:
             json.dump([{'name': 'sessionid', 'value': 'fixture-session'}], file)
 
-    def test_room_create_beats_first_then_carries_the_token_and_keeps_new_ones(self):
+    def test_room_create_signs_up_beats_first_then_carries_the_tokens(self):
         gui = self.gui
         sent = []
+        server_data = base64.b64encode(json.dumps({'device_token': '1|{"aid":1233}', 'dtoken_sign': 'sig'}).encode()).decode()
         def respond(**kwargs):
             sent.append(kwargs)
             beat = '/passport/token/beat/v2/' in kwargs['url']
-            response = Mock(status_code=200, headers={'X-Tt-Token': 'issued' if beat else 'renewed'}, text='{}')
-            response.json.return_value = {'data': {}, 'message': 'success'}
+            dsign = '/service/2/dsign/' in kwargs['url']
+            response = Mock(status_code=200, headers={} if dsign else {'X-Tt-Token': 'issued' if beat else 'renewed'},
+                            text='{}')
+            response.json.return_value = ({'message': 'success', 'tt-device-guard-server-data': server_data}
+                                          if '/service/2/dsign/' in kwargs['url'] else {'data': {}, 'message': 'success'})
             return response
+        dsign_json = '{"device_id":"%s","device_properties":{"re_time":"x"}}' % DEVICE
         with gui.Stream(cookies_path=self.cookies, device_type='mobile',
                         device_profile={'device_id': DEVICE, 'install_id': '7100000000000000008'}) as stream, \
-             patch.object(pt, 'beats_enabled', True), \
+             patch.object(pt, 'beats_enabled', True), patch.object(pt, 'signups_enabled', True), \
              patch.object(stream.client, 'signature_headers', return_value={'x-gorgon': 'g'}), \
              patch.object(stream, '_activate_android'), patch.object(stream, 'save_cookies'), \
              patch.object(gui, 'resolve_host', return_value='api16-normal-useast5.tiktokv.us'), \
-             patch.object(gui, '_audit_webcast_request'), patch.object(stream.s, 'request', side_effect=respond):
+             patch.object(gui, '_audit_webcast_request'), patch.object(stream.s, 'request', side_effect=respond), \
+             patch('Libs.sdk_session.dsign_body', return_value=dsign_json):
             stream._request_json('POST', 'https://webcast16-normal-useast5.tiktokv.us/webcast/room/create/',
                                  params={'title': 't'}, data={'title': 't'})
-        beat, create = sent
+        dsign, beat, create = sent
+        # The sign-up: TTNet's gzipped JSON, the app's own headers ahead of the common ones.
+        self.assertEqual((dsign['method'], urlsplit(dsign['url']).path), ('POST', '/service/2/dsign/'))
+        self.assertEqual(parse_qsl(urlsplit(dsign['url']).query)[:2], [('from', 'normal'), ('from_error', 'normal')])
+        import gzip
+        self.assertEqual(gzip.decompress(dsign['data']).decode(), dsign_json)
+        self.assertEqual(list(dsign['headers'])[:5], ['Cookie', 'x-tt-request-tag', 'tt-ticket-guard-public-key',
+                                                      'x-bd-kmsv', 'X-SS-REQ-TICKET'])
+        self.assertEqual((dsign['headers']['x-tt-request-tag'], dsign['headers']['tt-device-guard-iteration-version'],
+                          dsign['headers']['Content-Type'], dsign['headers']['x-bd-content-encoding']),
+                         ('n=1;nr=011;bg=0;rs=112;t=0;s=-1;p=0', '1', 'application/json; charset=utf-8', 'gzip'))
+        self.assertEqual(pt.device_token(DEVICE), ('1|{"aid":1233}', 'sig'))
+        guard = json.loads(base64.b64decode(beat['headers']['tt-device-guard-client-data']))
+        self.assertEqual(guard['device_token'], '1|{"aid":1233}')
         self.assertEqual((beat['method'], urlsplit(beat['url']).path), ('GET', '/passport/token/beat/v2/'))
         self.assertEqual(parse_qsl(urlsplit(beat['url']).query)[:2], [('scene', 'boot'), ('first_beat', 'true')])
         self.assertNotIn('X-Tt-Token', beat['headers'])

@@ -10,8 +10,9 @@ client_versions._path = lambda: os.path.join(_VERSIONS_DIR, 'client_versions.jso
 client_versions._reset_for_tests()
 
 # The passport token and ticket-guard key a test creates stay out of the developer's folder, and no test
-# sends the token beat to TikTok (tests.test_passport_token switches it on against fakes).
+# sends the token beat or the device-guard sign-up (tests.test_passport_token switches them on against fakes).
 from Libs import passport_token
 _PASSPORT_DIR = tempfile.mkdtemp(prefix='passport-token-test-')
 passport_token._path = lambda: os.path.join(_PASSPORT_DIR, 'passport_tokens.json')
 passport_token.beats_enabled = False
+passport_token.signups_enabled = False
