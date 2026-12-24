@@ -68,6 +68,9 @@ class AnchorSocketWireTests(unittest.TestCase):
         self.assertEqual(values['fallback_timeout_mills'], '1000')
         self.assertEqual(values['x-tt-abtest'], '12345678,23456789')
         self.assertEqual(values['x-tt-ext-info'], 'etag=e;net_type=2;version=4.2.243.68-tiktok')
+        self.assertEqual(dict(room.handshake_headers(user_agent='ua', webcast_sdk_version='4740', ttnet_version='v',
+                                                     tnc_abtest='11111111,22222222,11111111'))['x-tt-abtest'],
+                         '11111111,22222222')
         self.assertNotIn('x-tt-abtest', dict(room.handshake_headers(user_agent='ua', webcast_sdk_version='4740',
                                                                      ttnet_version='v')))
 

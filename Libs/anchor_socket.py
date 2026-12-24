@@ -116,6 +116,8 @@ def handshake_headers(*, user_agent, webcast_sdk_version, ttnet_version, tnc_abt
     X-Tt-Token, its passport token; a cookie-only session has none.
     """
     headers = [('Connection', 'Upgrade'), ('Pragma', 'no-cache'), ('Cache-Control', 'no-cache'), ('x-support-ack', '1')]
+    # TTNet sends TNC's A/B-test list with repeated IDs removed (checked against the app's stored list).
+    tnc_abtest = ','.join(dict.fromkeys(i for i in str(tnc_abtest or '').split(',') if i))
     if tnc_abtest:
         headers.append(('x-tt-abtest', tnc_abtest))
     if tnc_etag:

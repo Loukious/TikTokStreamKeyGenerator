@@ -1659,8 +1659,10 @@ class Stream:
         fields = (("seq_id", str(seq_id)), ("service", str(service)), ("method", str(method)),
                   ("payload_encoding", "pb_base64"), ("payload", base64.b64encode(payload).decode("ascii")),
                   ("header_msg_id", str(msg_id)), ("request_time_ms", str(request_time_ms)), ("trace_enable", "0"))
-        # OkHttp's form encoding escapes "/", "+" and "=" (and keeps "*").
-        body = "&".join(f"{key}={urllib.parse.quote(value, safe='*')}" for key, value in fields).encode()
+        # TTNet's Retrofit form (FormUrlEncodedTypedOutput) uses Java's URLEncoder: letters, digits and
+        # ".-*_" stay, a space becomes "+", everything else is percent-encoded.
+        body = "&".join(f"{key}={urllib.parse.quote_plus(value, safe='*').replace('~', '%7E')}"
+                        for key, value in fields).encode()
         payload_json = self._request_json_with_webcast_fallback(
             "POST", self.getServerUrl() + "webcast/room/uplink/", params=params, data=body,
             headers={"content-type": "application/x-www-form-urlencoded; charset=UTF-8", **self._store_region_headers()},
