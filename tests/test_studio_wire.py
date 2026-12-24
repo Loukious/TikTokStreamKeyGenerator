@@ -62,7 +62,8 @@ class WireTests(unittest.TestCase):
              gui.Stream(cookies_path=str(cookies), device_type=kind, device_profile=record) as stream, \
              patch.object(stream, 'getLiveStudioLatestVersion', return_value='1.42.4'), \
              patch.object(stream, '_webcast_candidate_urls', side_effect=lambda url, *_, **__: [url]), \
-             patch.object(stream, 'save_cookies'):
+             patch.object(stream, 'save_cookies'), \
+             patch('Libs.passport_token.shared_host', return_value=True):   # the local server stands in for TikTok
             params = stream._studio_params(device_id=record['device_id'], install_id=record['install_id'])
             stream._signed_get_json(self.base + 'webcast/room/continue/', params=params)
             stream._signed_post_form(self.base + 'webcast/room/ping/anchor/', params=params, data={'status': '2'})

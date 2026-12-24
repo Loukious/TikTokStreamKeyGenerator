@@ -24,8 +24,7 @@ ACCESS_KEY = '365b20e8f6c343df1eff65214a0e3e74'
 CHANNEL = 'live_im_push_compress_zstd_dict'
 MAX_PACKAGE_BYTES = 4 * 1024 * 1024
 # Gecko URLs carry the app's common parameters without the webcast-only ones.
-_WEBCAST_ONLY = ('webcast_sdk_version', 'webcast_language', 'webcast_locale', 'effect_sdk_version',
-                 'current_network_quality_info')
+from Libs.client_profiles import ANDROID_WEBCAST_ONLY_PARAMS as _WEBCAST_ONLY
 _LOCK = threading.Lock()
 _LOADED = {}
 
@@ -133,6 +132,7 @@ def ensure(stream):
         url, body, headers = stream._android_request('POST', f'https://{host}{GECKO_PATH}', params, body, None,
                                                      {'content-type': 'application/json'})
         response = stream.s.request(method='POST', url=url, data=body, headers=headers, timeout=15, allow_redirects=False)
+        stream._android_response(url, response)
         package = package_from_reply(response.json()) if response.status_code == 200 else None
         if response.status_code != 200:
             raise ValueError(f'Gecko HTTP {response.status_code}')

@@ -28,3 +28,6 @@ ttv*.json
 /package.json
 .nuitka-cache/
 /client_versions.json
+# Per-device state the GUI keeps next to config.json (security-SDK session, passport token and key)
+/sdk_sessions.json
+/passport_tokens.json

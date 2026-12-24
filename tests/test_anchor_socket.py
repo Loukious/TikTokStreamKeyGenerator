@@ -71,6 +71,12 @@ class AnchorSocketWireTests(unittest.TestCase):
         self.assertEqual(dict(room.handshake_headers(user_agent='ua', webcast_sdk_version='4740', ttnet_version='v',
                                                      tnc_abtest='11111111,22222222,11111111'))['x-tt-abtest'],
                          '11111111,22222222')
+        names = [name for name, _ in room.handshake_headers(user_agent='ua', webcast_sdk_version='4740', ttnet_version='v',
+                                                            tnc_abtest='1', tnc_etag='e', tt_token='token')]
+        self.assertEqual(names[names.index('x-tt-ext-info') + 1:names.index('x-tt-ext-info') + 3],
+                         ['X-Tt-Token', 'fallback_timeout_mills'])
+        self.assertNotIn('X-Tt-Token', dict(room.handshake_headers(user_agent='ua', webcast_sdk_version='4740',
+                                                                   ttnet_version='v', tnc_etag='e')))
         self.assertNotIn('x-tt-abtest', dict(room.handshake_headers(user_agent='ua', webcast_sdk_version='4740',
                                                                      ttnet_version='v')))
 

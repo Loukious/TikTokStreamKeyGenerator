@@ -95,6 +95,7 @@ from Libs.domain_routing import (
     build_live_studio_browser_version,
     get_synced_unix_seconds,
     resolve_api_host_candidates,
+    resolve_host,
     resolve_webcast_base_url,
     studio_ttnet_headers,
     resolve_webcast_host_candidates,
@@ -107,7 +108,8 @@ from Libs.device_gen import (
 from Libs.studio_release import fetch_live_studio_latest_version, studio_webcast_sdk_version
 from Libs.signing_backend import signature_headers, is_development
 from Libs.ios_device_gen import register_ios_device_identifiers
-from Libs.client_profiles import (ClientImplementation, MOBILE_PLATFORMS, android_param_order, android_query,
+from Libs import passport_token
+from Libs.client_profiles import (ANDROID_WEBCAST_ONLY_PARAMS, ClientImplementation, MOBILE_PLATFORMS, android_param_order, android_query,
                                   android_request_headers,
                                   device_records, mobile_platform, mobile_record_defaults, normalize_device_type,
                                   switch_mobile_platform)
@@ -1022,6 +1024,7 @@ class Stream:
             url, _, headers = self._android_request('GET', url, params, None, None,
                                                     {'x-tt-request-tag': f"t=0;n={1 if first else 0}"})
             response = self.s.request(method='GET', url=url, headers=headers, timeout=12, allow_redirects=False)
+            self._android_response(url, response)
             if response.status_code == 200 and (response.json() or {}).get('message') == 'success':
                 with _ANDROID_ACTIVATION_LOCK:
                     entry['done'] = True
@@ -1058,15 +1061,40 @@ class Stream:
             url = url + ('&' if '?' in url else '?') + query
         prepared.url = url
         jar = getattr(self.s.cookies, 'jar', self.s.cookies)
-        values = dict(aid=self.client.aid, device_id=self.client.record.get('device_id', ''),
+        device_id = self.client.record.get('device_id', '')
+        values = dict(aid=self.client.aid, device_id=device_id,
                       user_agent=self.client.android_user_agent(),
                       cookie=requests.cookies.get_cookie_header(jar, prepared) or '',
                       content_type=content_type, extra=dict(caller), store_region=store_region,
-                      store_region_src=store_region_src, ticket_ms=int(time.time() * 1000))
+                      store_region_src=store_region_src, ticket_ms=int(time.time() * 1000),
+                      passport=passport_token.request_headers(device_id, self._cookie_value('sessionid'), url,
+                                                              get_synced_unix_seconds()))
         signed = self.client.signature_headers(get_synced_unix_seconds(), url=url,
                                                headers=android_request_headers(**values), body=body)
         signed = {str(key).lower(): value for key, value in (signed or {}).items()}
         return url, body, android_request_headers(**values, stub=signed.get('x-ss-stub'), signatures=signed)
+
+    def _android_response(self, url, response):
+        """Keep the passport token an Android response carries, as the app's TokenFactory does."""
+        try:
+            passport_token.observe(self.client.record.get('device_id', ''), self._cookie_value('sessionid'), url,
+                                   response.headers)
+        except Exception as exc:
+            print(f"Passport token not kept: {type(exc).__name__}")
+
+    def _passport_beat(self):
+        """The app's token beat: at the start of a run, then every 10 minutes while requests go out."""
+        device_id = str(self.client.record.get('device_id') or '')
+        sessionid = self._cookie_value('sessionid')
+        query = passport_token.beat_due(device_id, sessionid) if device_id else None
+        if not query:
+            return
+        try:
+            host = resolve_host(passport_token.BEAT_HOST, self.s) or passport_token.BEAT_HOST
+            payload = self._request_json('GET', f'https://{host}{passport_token.BEAT_PATH}', params=query, timeout=12)
+            passport_token.beat_done(device_id, sessionid, payload)
+        except Exception as exc:
+            print(f"Token beat failed: {type(exc).__name__}")
 
     def _request_json(
         self,
@@ -1103,6 +1131,9 @@ class Stream:
             params.pop('webcast_sdk_version', None)
             if path.startswith('/webcast/') and 'webcast_sdk_version' in common:
                 params['webcast_sdk_version'] = common['webcast_sdk_version']
+            elif common['device_platform'] == 'android':
+                for key in ANDROID_WEBCAST_ONLY_PARAMS:
+                    params.pop(key, None)
             params.update(aid=self.client.aid, device_id=self.client.record.get('device_id', ''),
                           iid=self.client.record.get('install_id', ''), device_platform=common['device_platform'])
             for key in ('install_id', 'live_studio', 'multi_stream_scene', 'multi_stream_source'):
@@ -1119,6 +1150,7 @@ class Stream:
             self._apply_live_studio_headers()
         if mobile and common['device_platform'] == 'android':
             self._activate_android()
+            self._passport_beat()
             url, data, request_headers = self._android_request(method, url, android_param_order(params), data, files,
                                                                request_headers)
             params, files = None, None
@@ -1172,6 +1204,8 @@ class Stream:
         if cancel is not None and cancel.is_set():
             raise TimeoutError('Account refresh was superseded.')
         update_ntp_from_response(t0_ms, response)
+        if mobile and common['device_platform'] == 'android':
+            self._android_response(url, response)
         _audit_webcast_request(method, url, params, request_headers, response.status_code)
         try:
             self.save_cookies()

@@ -108,12 +108,12 @@ def ext_info(etag, ttnet_version, net_type=2):
 
 
 def handshake_headers(*, user_agent, webcast_sdk_version, ttnet_version, tnc_abtest='', tnc_etag='', cookie='',
-                      trace_id='', reconnects=0, last_error=0, cylons=''):
+                      trace_id='', reconnects=0, last_error=0, cylons='', tt_token=''):
     """The room socket's handshake headers in the order TikTok 48.3.3 sends them (Host goes first;
     Sec-WebSocket-Key, the permessage-deflate offer and the pbbp2 subprotocol go last).
 
-    x-tt-abtest and x-tt-ext-info come from TTNet's TNC exchange. The logged-in app also sends
-    X-Tt-Token, its passport token; a cookie-only session has none.
+    x-tt-abtest and x-tt-ext-info come from TTNet's TNC exchange; X-Tt-Token is the passport token
+    (Libs.passport_token) when one is held.
     """
     headers = [('Connection', 'Upgrade'), ('Pragma', 'no-cache'), ('Cache-Control', 'no-cache'), ('x-support-ack', '1')]
     # TTNet sends TNC's A/B-test list with repeated IDs removed (checked against the app's stored list).
@@ -122,6 +122,8 @@ def handshake_headers(*, user_agent, webcast_sdk_version, ttnet_version, tnc_abt
         headers.append(('x-tt-abtest', tnc_abtest))
     if tnc_etag:
         headers.append(('x-tt-ext-info', ext_info(tnc_etag, ttnet_version)))
+    if tt_token:
+        headers.append(('X-Tt-Token', tt_token))
     headers += [('fallback_timeout_mills', str(FALLBACK_TIMEOUT_MILLIS)), ('sdk-version', str(webcast_sdk_version)),
                 ('x-bd-kmsv', '0'), ('x-tt-request-tag', request_tag(reconnects, last_error)), ('Upgrade', 'websocket'),
                 ('Origin', f'wss://{SOCKET_HOST}'), ('Sec-WebSocket-Version', '13'),
@@ -702,7 +704,7 @@ class AnchorSocket:
                                cdid=ids.get('cdid', ''), openudid=ids.get('openudid', ''),
                                compress='zstd_dict' if self.dictionary else 'gzip',
                                zstd_dict_version=self.dictionary.version if self.dictionary else None)
-        from Libs import client_versions
+        from Libs import client_versions, passport_token
         from Libs.domain_routing import resolve_host, tnc_state, ttnet_trace_id
         import requests
         # TTNet sends the socket to TNC's host for webcast-ws.tiktokv.com; Origin keeps the original.
@@ -722,7 +724,8 @@ class AnchorSocket:
             ttnet_version=release.get('ttnet_version') or client_versions.BUILTIN_ANDROID['ttnet_version'],
             tnc_abtest=tnc.get('abtest', ''), tnc_etag=tnc.get('etag', ''), cookie=cookie,
             trace_id=ttnet_trace_id(device_id, record.get('aid', '1233')),
-            reconnects=reconnects, last_error=last_error, cylons=cylons)
+            reconnects=reconnects, last_error=last_error, cylons=cylons,
+            tt_token=passport_token.token(device_id, stream._cookie_value('sessionid')))
         ws = self.connector(url, headers)
         with ws:
             with self._lock:

@@ -1,0 +1,240 @@
+"""TikTok 48.3.3's passport token (X-Tt-Token) and ticket-guard headers on Android requests.
+
+The app's TokenFactory adds sdk-version 2, passport-sdk-version 1 and the X-Tt-Token it holds to every
+request for its cookie hosts (tiktok.com, tiktokv.com, ...). On /passport/ paths it also asks for a token
+(passport-sdk-settings/-sign: x-tt-token) and presents its ticket-guard key (an ECDSA P-256 key the app
+generates once per install). On guarded paths, once it holds a token, it signs
+"ticket=<token>&path=<path>&timestamp=<s>" with that key (tt-ticket-guard-client-data). The ts_sign in that
+data is issued only at a login inside the app, so here it stays empty, as the app sends it without one.
+
+The token comes from the token beat (GET /passport/token/beat/v2/), which the app sends at start
+(scene=boot) and every 10 minutes (scene=polling) for any logged-in account, and from any response that
+carries X-Tt-Token. The token belongs to the login session; a different sessionid drops it.
+
+State per device: passport_tokens.json next to config.json, like the app's own storage. It holds the
+ticket-guard private key, the token, a short hash of the session it belongs to and whether the device's
+first beat happened.
+"""
+import base64
+import hashlib
+import json
+import os
+import threading
+import time
+import urllib.parse
+
+BEAT_HOST = 'api-va.tiktokv.com'
+BEAT_PATH = '/passport/token/beat/v2/'
+BEAT_SECONDS = 600
+_FILE = 'passport_tokens.json'
+# The app's share_cookie_host_list: a host matches itself or any subdomain.
+SHARE_COOKIE_HOSTS = ('tiktok.com', 'tiktokv.com', 'tiktokv.us', 'tiktokv.eu', 'tiktokw.eu', 'tiktokw.us',
+                      'byteoversea.com', 'ttapis.com')
+# The app's token_guard_config (version 11): every path under these prefixes is guarded ...
+GUARD_PREFIXES = ('/passport/', '/aweme/comment/', '/aweme/v1/comment/', '/aweme/v2/comment/', '/tiktok/upvote/',
+                  '/tiktok/v1/upvote/', '/tiktok/v2/upvote/', '/tiktok/bulletin/', '/aweme/v2/commit/',
+                  '/aweme/v1/commit/', '/aweme/commit/', '/tiktok/v1/im/', '/tiktok/v2/im/', '/tiktok/im/',
+                  '/aweme/v1/create/', '/aweme/v2/create/', '/aweme/create/', '/aweme/upload/', '/aweme/v1/upload/',
+                  '/aweme/v2/upload/', '/tiktok/thought/', '/tiktok/v1/thought/', '/tiktok/v2/thought/',
+                  '/v1/conversation/', '/v2/conversation/', '/tiktok/ba/', '/tiktok/v1/ba/', '/tiktok/v2/ba/')
+# ... and these LIVE paths (the config's webcast entries; its other exact paths are outside LIVE).
+GUARD_LIVE_PATHS = frozenset((
+    '/tikcast/linkmic/apply/', '/webcast/anchor/live_fragment/post/', '/webcast/envelope/rush/',
+    '/webcast/envelope/send/', '/webcast/game_revenue/guess/bet/', '/webcast/game_revenue/guess/claim_task_reward/',
+    '/webcast/game_revenue/guess/create_guess/', '/webcast/gift/send/', '/webcast/goody_bag/send/',
+    '/webcast/goody_bag/signup/', '/webcast/linkmic_multi_guest/reserve/', '/webcast/partnership/reward/drops_claim/',
+    '/webcast/portal/send/', '/webcast/privilege/star_comment/purchase/', '/webcast/room/chat/',
+    '/webcast/room/create/', '/webcast/room/enter/', '/webcast/room/like/', '/webcast/room/pin/',
+    '/webcast/room/share/', '/webcast/sub/contract/create/', '/webcast/sub/gift/contract_create/',
+    '/webcast/user/relation/update/', '/webcast/wallet_api/diamond_buy/', '/webcast/wallet_api/diamond_buy_external/',
+    '/webcast/wallet_api/diamond_exchange/', '/webcast/wallet_api_tiktok/withdraw/get_withdraw_version/'))
+
+_lock = threading.Lock()
+_cache = None
+beats_enabled = True   # the offline tests switch the beat off
+_beats = {}          # (device, session) -> monotonic time of this run's last beat
+
+
+def _path():
+    from Libs.app_paths import user_data_dir
+    return os.path.join(user_data_dir(), _FILE)
+
+
+def _devices():
+    global _cache
+    if _cache is None:
+        try:
+            with open(_path(), encoding='utf-8') as file:
+                _cache = {k: v for k, v in json.load(file).get('devices', {}).items() if isinstance(v, dict)}
+        except (OSError, ValueError, AttributeError):
+            _cache = {}
+    return _cache
+
+
+def _save():
+    try:
+        os.makedirs(os.path.dirname(_path()), exist_ok=True)
+        temporary = _path() + '.tmp'
+        with open(temporary, 'w', encoding='utf-8') as file:
+            json.dump({'schema': 1, 'devices': _devices()}, file, indent=1)
+        os.replace(temporary, _path())
+    except OSError:
+        pass   # Still used for this run.
+
+
+def session_hash(sessionid):
+    """Which login a token belongs to, without keeping the session itself."""
+    return hashlib.sha256(str(sessionid or '').encode()).hexdigest()[:16] if sessionid else ''
+
+
+def _entry(device_id):
+    return _devices().setdefault(str(device_id), {})
+
+
+def _key(device_id):
+    """The device's ticket-guard key, created on first use (call with _lock held)."""
+    from Crypto.PublicKey import ECC
+    entry = _entry(device_id)
+    scalar = str(entry.get('ticket_guard_key') or '')
+    if len(scalar) == 64:
+        try:
+            return ECC.construct(curve='P-256', d=int(scalar, 16))
+        except ValueError:
+            pass
+    key = ECC.generate(curve='P-256')
+    entry['ticket_guard_key'] = f'{int(key.d):064x}'
+    _save()
+    return key
+
+
+def public_key(device_id):
+    """Base64 of the 65-byte uncompressed point, as tt-ticket-guard-public-key."""
+    with _lock:
+        key = _key(device_id)
+    return base64.b64encode(key.public_key().export_key(format='SEC1', compress=False)).decode()
+
+
+def token(device_id, sessionid):
+    with _lock:
+        entry = _devices().get(str(device_id)) or {}
+        session = session_hash(sessionid)
+        return str(entry.get('token') or '') if session and entry.get('session') == session else ''
+
+
+def store_token(device_id, sessionid, value):
+    session = session_hash(sessionid)
+    if not session:
+        return
+    with _lock:
+        entry = _entry(device_id)
+        if entry.get('token') != value or entry.get('session') != session:
+            entry.update(token=str(value or ''), session=session, saved_at=int(time.time()))
+            _save()
+
+
+def shared_host(host):
+    host = str(host or '').lower().rstrip('.')
+    return any(host == item or host.endswith('.' + item) for item in SHARE_COOKIE_HOSTS)
+
+
+def guarded(path):
+    path = path if path.endswith('/') else path + '/'
+    return path in GUARD_LIVE_PATHS or path.startswith(GUARD_PREFIXES)
+
+
+def client_data(device_id, ticket, path, timestamp):
+    """tt-ticket-guard-client-data: Base64 of ClientData in Gson's field order, signed with the device key."""
+    from Crypto.Hash import SHA256
+    from Crypto.Signature import DSS
+    with _lock:
+        key = _key(device_id)
+    content = f'ticket={ticket}&path={path}&timestamp={int(timestamp)}'.encode()
+    sign = DSS.new(key, 'fips-186-3', encoding='der').sign(SHA256.new(content))
+    data = {'req_content': 'ticket,path,timestamp', 'req_sign': base64.b64encode(sign).decode(),
+            'timestamp': int(timestamp), 'ts_sign': ''}
+    return base64.b64encode(json.dumps(data, separators=(',', ':')).encode()).decode()
+
+
+def request_headers(device_id, sessionid, url, timestamp):
+    """TokenFactory's headers for one request, in the order TTNet sends them (its HashMap's order).
+
+    Empty for hosts outside the app's cookie hosts (the request then has neither sdk-version header).
+    """
+    from Libs.mobile_requests import java_hashmap_order
+    parts = urllib.parse.urlsplit(url)
+    if not shared_host(parts.hostname):
+        return []
+    path = parts.path or '/'
+    held = token(device_id, sessionid)
+    fields = {}
+    if held:
+        fields['X-Tt-Token'] = held
+    fields.update({'sdk-version': '2', 'passport-sdk-version': '1'})
+    provider = {}
+    if path.startswith('/passport/'):
+        fields.update({'passport-sdk-settings': 'x-tt-token', 'passport-sdk-sign': 'x-tt-token'})
+        provider = {'tt-ticket-guard-public-key': public_key(device_id), 'tt-ticket-guard-version': '3',
+                    'tt-ticket-guard-iteration-version': '0'}
+        fields.update(provider)
+    if held and guarded(path):
+        fields.update({'tt-ticket-guard-version': '3', 'tt-ticket-guard-iteration-version': '0',
+                       'tt-ticket-guard-public-key': provider.get('tt-ticket-guard-public-key') or public_key(device_id),
+                       'tt-ticket-guard-client-data': client_data(device_id, held, path, timestamp)})
+    return [(name, fields[name]) for name in java_hashmap_order(fields)]
+
+
+def observe(device_id, sessionid, url, response_headers):
+    """Keep an X-Tt-Token the server sends on one of the app's cookie hosts."""
+    if not shared_host(urllib.parse.urlsplit(url).hostname):
+        return
+    try:
+        items = list((response_headers or {}).items())
+    except (AttributeError, TypeError):
+        return
+    value = ''
+    for name, item in items:
+        if str(name).lower() == 'x-tt-token':
+            value = str(item or '')
+    if value:
+        store_token(device_id, sessionid, value)
+
+
+def beat_due(device_id, sessionid):
+    """The beat's query when one is due (start of a run, then every 10 minutes), else None.
+
+    Marks the beat as sent, so concurrent requests don't send another.
+    """
+    session = session_hash(sessionid)
+    if not session or not beats_enabled:
+        return None
+    with _lock:
+        last = _beats.get((str(device_id), session))
+        now = time.monotonic()
+        if last is not None and now - last < BEAT_SECONDS:
+            return None
+        _beats[(str(device_id), session)] = now
+        first = not _entry(device_id).get('first_beat_done')
+    return {'scene': 'boot' if last is None else 'polling', 'first_beat': 'true' if first else 'false'}
+
+
+def beat_done(device_id, sessionid, payload):
+    """After a beat: the device's first beat is over; an expired session drops its token."""
+    data = (payload or {}).get('data') if isinstance(payload, dict) else None
+    with _lock:
+        entry = _entry(device_id)
+        changed = not entry.get('first_beat_done')
+        entry['first_beat_done'] = True
+        if isinstance(data, dict) and str(data.get('name') or data.get('error_name') or '') == 'session_expired':
+            changed = changed or bool(entry.get('token'))
+            entry.pop('token', None)
+            entry.pop('session', None)
+        if changed:
+            _save()
+
+
+def reset():
+    """Forget this run's beats and the loaded file (tests)."""
+    global _cache
+    with _lock:
+        _cache = None
+        _beats.clear()

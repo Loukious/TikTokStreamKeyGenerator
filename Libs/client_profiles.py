@@ -34,10 +34,13 @@ def android_query(params):
 
 
 def android_request_headers(*, aid, device_id, user_agent, cookie='', content_type=None, extra=None,
-                            store_region='', store_region_src='', ticket_ms=None, stub=None, signatures=None):
+                            store_region='', store_region_src='', ticket_ms=None, stub=None, signatures=None,
+                            passport=None):
     """An Android app request's headers in the order TTNet sends them.
 
     Signatures go last as X-Argus, X-Gorgon, X-Khronos, X-Ladon; the body's X-SS-STUB follows Content-Type.
+    passport: TokenFactory's ordered headers (Libs.passport_token.request_headers); by default only its
+    sdk-version and passport-sdk-version.
     """
     import time
     from Libs.domain_routing import ttnet_trace_id
@@ -49,8 +52,9 @@ def android_request_headers(*, aid, device_id, user_agent, cookie='', content_ty
         'x-bd-kmsv': '0',
         'X-SS-REQ-TICKET': str(ticket_ms or int(time.time() * 1000)),
         'x-tt-pba-encode': '4020',
-        'sdk-version': '2',
-        'passport-sdk-version': '1',
+    })
+    headers.update(dict(passport) if passport is not None else {'sdk-version': '2', 'passport-sdk-version': '1'})
+    headers.update({
         'oec-cs-si-a': '2',
         'oec-cs-sdk-version': release.get('oec_cs_sdk_version') or client_versions.BUILTIN_ANDROID['oec_cs_sdk_version'],
         'oec-vc-sdk-version': release.get('oec_vc_sdk_version') or client_versions.BUILTIN_ANDROID['oec_vc_sdk_version'],
@@ -84,6 +88,10 @@ def android_request_headers(*, aid, device_id, user_agent, cookie='', content_ty
 # The common parameters TikTok 48.3.3 appends to an Android webcast request, in its order, after the
 # request's own ones (read from the app's own URLs). The app sends no cdid, openudid, android_id,
 # clientudid, ttnet_version or cronet_version on these requests.
+# Added by the LIVE module's own network stack (ResponseInterceptorV2) to its webcast requests only; the
+# account SDK's /passport/ requests and Gecko's go out without them.
+ANDROID_WEBCAST_ONLY_PARAMS = ('webcast_sdk_version', 'webcast_language', 'webcast_locale', 'effect_sdk_version',
+                               'current_network_quality_info')
 ANDROID_COMMON_ORDER = (
     'device_platform', 'os', 'ssmix', '_rticket', 'channel', 'aid', 'app_name', 'version_code', 'version_name',
     'manifest_version_code', 'update_version_code', 'ab_version', 'resolution', 'dpi', 'device_type', 'device_brand',
