@@ -9,11 +9,13 @@ MOBILE_PLATFORMS = (('Android', 'android'), ('iPhone', 'iphone'), ('iPad', 'ipad
 IOS_APP_VERSION = '46.5.0'
 IOS_SDK_VERSION = 'v05.02.09-ov-iOS'
 ANDROID_FRAME_SDK = {
-    'sdk_version': 'v05.03.01-ov-android', 'rk_k': 0,
+    'sdk_version': 'v05.03.05-ov-android', 'rk_k': 0,
     'metadata_field6': 270088, 'metadata_field7': 3,
     'captured_rule_1008': True,
 }
-ANDROID_FIXTURE_FRAME_SDK = {**ANDROID_FRAME_SDK, 'metadata_field7': 4, 'captured_rule_1008': False}
+# Defaults that earlier GUI versions saved in profiles; never a user's choice.
+ANDROID_471_FRAME_SDK = {**ANDROID_FRAME_SDK, 'sdk_version': 'v05.03.01-ov-android'}
+ANDROID_FIXTURE_FRAME_SDK = {**ANDROID_471_FRAME_SDK, 'metadata_field7': 4, 'captured_rule_1008': False}
 
 # The Webcast SDK uses a version series independent of the TikTok app.
 _IOS_WEBCAST_SDK_VERSIONS = {'46.5.0': '4560'}
@@ -176,9 +178,9 @@ def mobile_record_defaults(record):
     # app's registry holds the "*" rule 229 (version 1008) matching
     # /live/ms/framesign, so collection succeeds (field 7 = 3) with one
     # evidence record; field 7 = 4 without evidence is only the empty-registry
-    # fixture state. A saved copy of that former default was never a user
-    # choice and is upgraded too.
-    if result.get('frame_sdk') in (None, ANDROID_FIXTURE_FRAME_SDK):
+    # fixture state. Saved copies of former defaults were never a user
+    # choice and are upgraded too.
+    if result.get('frame_sdk') in (None, ANDROID_471_FRAME_SDK, ANDROID_FIXTURE_FRAME_SDK):
         result['frame_sdk'] = dict(ANDROID_FRAME_SDK)
     return result
 

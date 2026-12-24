@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import patch
 
 from Libs import ffmpeg_sei_proxy as proxy
-from Libs.client_profiles import ANDROID_FIXTURE_FRAME_SDK, mobile_record_defaults
+from Libs.client_profiles import ANDROID_471_FRAME_SDK, ANDROID_FIXTURE_FRAME_SDK, mobile_record_defaults
 from Libs.error_reporting import OperationError
 
 
@@ -138,8 +138,10 @@ class MobileFrameInputTests(unittest.TestCase):
     def test_android_frame_sdk_defaults_to_live_registry_state(self):
         fresh = mobile_record_defaults({'mobile_platform': 'android'})
         self.assertEqual((fresh['frame_sdk']['metadata_field7'], fresh['frame_sdk']['captured_rule_1008']), (3, True))
-        stale = mobile_record_defaults({'mobile_platform': 'android', 'frame_sdk': dict(ANDROID_FIXTURE_FRAME_SDK)})
-        self.assertEqual(stale['frame_sdk']['metadata_field7'], 3)
+        self.assertEqual(fresh['frame_sdk']['sdk_version'], 'v05.03.05-ov-android')
+        for former in (ANDROID_471_FRAME_SDK, ANDROID_FIXTURE_FRAME_SDK):
+            saved = mobile_record_defaults({'mobile_platform': 'android', 'frame_sdk': dict(former)})
+            self.assertEqual(saved['frame_sdk'], fresh['frame_sdk'])
         custom = {**ANDROID_FIXTURE_FRAME_SDK, 'metadata_field6': 1}
         self.assertEqual(mobile_record_defaults({'mobile_platform': 'android', 'frame_sdk': custom})['frame_sdk'], custom)
 
