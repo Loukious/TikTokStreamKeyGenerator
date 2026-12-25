@@ -368,6 +368,73 @@ class IOSPassportTests(unittest.TestCase):
 
 
 class IOSRequestTests(AndroidRequestTests):
+    def setUp(self):
+        super().setUp()
+        self.gui._IOS_LAUNCHED.clear()
+        self.addCleanup(self.gui._IOS_LAUNCHED.clear)
+
+    def test_ios_launch_adopts_the_install_id_registration_returns(self):
+        gui = self.gui
+        sent = []
+        def respond(**kwargs):
+            sent.append(kwargs)
+            response = Mock(status_code=200, headers={}, text='{}', content=b'{}')
+            response.json.return_value = {'data': {}, 'message': 'success'}
+            return response
+        def register(session, **kwargs):
+            return {**kwargs['device_profile'], 'install_id': '7100000000000000077'}
+        with gui.Stream(cookies_path=self.cookies, device_type='mobile', device_profile=dict(IOS)) as stream, \
+             patch('Libs.ios_device_gen.register_ios_device_identifiers', side_effect=register), \
+             patch.object(pt, 'signups_enabled', True), patch.object(pt, 'beats_enabled', False), \
+             patch.object(stream.client, 'signature_headers', return_value={'x-gorgon': 'g'}), \
+             patch.object(stream, 'save_cookies'), patch.object(gui, 'resolve_host', return_value='api-va.tiktokv.com'), \
+             patch.object(gui, '_audit_webcast_request'), patch.object(stream.s, 'request', side_effect=respond):
+            stream._request_json('GET', 'https://api-va.tiktokv.com/passport/account/info/v2/')
+        self.assertEqual(pt.ios_install_id(DEVICE), '7100000000000000077')
+        info = [item for item in sent if '/account/info/' in item['url']][0]
+        self.assertEqual(dict(parse_qsl(urlsplit(info['url']).query))['iid'], '7100000000000000077')
+        with gui.Stream(cookies_path=self.cookies, device_type='mobile', device_profile=dict(IOS)) as later:
+            self.assertEqual(later.client.record['install_id'], '7100000000000000077')
+
+    def test_ios_anchor_ping_form_protobuf_reply_and_stream_status(self):
+        gui = self.gui
+        def varint(n):
+            out = b''
+            while True:
+                byte, n = n & 127, n >> 7
+                if n:
+                    out += bytes([byte | 128])
+                else:
+                    return out + bytes([byte])
+        def ld(field, data):
+            return varint(field << 3 | 2) + varint(len(data)) + data
+        reply = ld(1, varint(1 << 3) + varint(0) + varint(5 << 3) + varint(1766600000)) + ld(2, ld(1, varint(1 << 3) + varint(0)))
+        sent = []
+        def respond(**kwargs):
+            sent.append(kwargs)
+            response = Mock(status_code=200, headers={}, content=reply, text='')
+            response.json.side_effect = ValueError('not JSON')
+            return response
+        with gui.Stream(cookies_path=self.cookies, device_type='mobile', device_profile=dict(IOS)) as stream, \
+             patch.object(stream.client, 'signature_headers', return_value={'x-gorgon': 'g'}), \
+             patch.object(stream, 'save_cookies'), patch.object(stream, '_ensure_region_context'), \
+             patch.object(stream, 'getServerUrl', return_value='https://webcast16-normal-c-useast2a.tiktokv.com/'), \
+             patch.object(gui, '_audit_webcast_request'), patch.object(stream.s, 'request', side_effect=respond):
+            info = stream._pingAnchorStatus(gui.ANCHOR_STATUS_LIVING, room_id='9001', stream_id='9002')
+            stream._pingAnchorStatus(gui.ANCHOR_STATUS_FINISH, room_id='9001', stream_id='9002')
+        self.assertEqual(info['status_code'], 0)
+        ping, status, finish = [item for item in sent if '/get_domains/' not in item['url']]
+        self.assertEqual(urlsplit(ping['url']).path, '/webcast/room/ping/anchor/')
+        self.assertEqual(ping['headers']['response-format'], 'protobuf')
+        form = ping['data'].decode()
+        self.assertRegex(form, r'^request_time_ms=1[0-9]{12}(\.[0-9]+)?&room_id=9001&status=2&stream_id=9002$')
+        self.assertNotIn('frame_rate', form)   # a screen-share LIVE has no stream-engine log
+        self.assertEqual((status['method'], urlsplit(status['url']).path), ('POST', '/webcast/room/stream_status/'))
+        self.assertRegex(status['data'].decode(), r'^room_id=9001&status=1&stream_id=9002&timestamp=1[0-9]{12}$')
+        self.assertRegex(finish['data'].decode(), r'^reason_no=1&request_time_ms=[0-9.]+&room_id=9001&status=4&stream_id=9002$')
+        query = dict(parse_qsl(urlsplit(ping['url']).query))
+        self.assertEqual((query['effect_sdk_version'], query['webcast_sdk_version'], query['version_code']),
+                         ('22.0.0', '4560', '46.5.0'))
     def test_room_create_signs_up_beats_first_then_carries_the_tokens(self):
         gui = self.gui
         sent = []
@@ -378,10 +445,16 @@ class IOSRequestTests(AndroidRequestTests):
             beat = '/passport/token/beat/v2/' in kwargs['url']
             dsign = '/service/2/dsign/' in kwargs['url']
             headers = {'x-Tt-Token': 'issued'} if beat else {'tt-device-guard-server-data': server_data} if dsign else {}
-            response = Mock(status_code=200, headers=headers, text='{}')
-            response.json.return_value = {'data': {}, 'message': 'success'}
+            response = Mock(status_code=200, headers=headers, text='{}', content=b'{}')
+            response.json.return_value = ({'data': {'is_activated': 1}, 'message': 'success'}
+                                          if 'app_alert_check' in kwargs['url'] else {'data': {}, 'message': 'success'})
             return response
+        registered = []
+        def register(session, **kwargs):
+            registered.append(kwargs['device_profile']['device_id'])
+            return dict(kwargs['device_profile'])
         with gui.Stream(cookies_path=self.cookies, device_type='mobile', device_profile=dict(IOS)) as stream, \
+             patch('Libs.ios_device_gen.register_ios_device_identifiers', side_effect=register), \
              patch.object(pt, 'beats_enabled', True), patch.object(pt, 'signups_enabled', True), \
              patch.object(stream.client, 'signature_headers', return_value={'x-gorgon': 'g'}) as single, \
              patch.object(stream.client, 'signature_headers_batch', side_effect=lambda entries: [{'x-gorgon': 'g'}] * len(entries)) as batch, \
@@ -390,7 +463,16 @@ class IOSRequestTests(AndroidRequestTests):
             stream._request_json('POST', 'https://webcast16-normal-c-useast2a.tiktokv.com/webcast/room/create/',
                                  params={'title': 't'}, data={'title': 't'})
             stream._request_json('GET', 'https://webcast16-normal-c-useast2a.tiktokv.com/webcast/room/ping/anchor/')
-        dsign, beat, create, ping = sent
+        dsign, activation, beat, create, ping = sent
+        # Each launch: device registration, the sign-up after it, then the activation with TTInstall's own query.
+        self.assertEqual(registered, [DEVICE])
+        self.assertEqual((activation['method'], urlsplit(activation['url']).path), ('GET', '/service/2/app_alert_check/'))
+        query = urlsplit(activation['url']).query
+        self.assertTrue(query.startswith('iid=7100000000000000008&channel=App%20Store&app_name=musical_ly&aid=1233&'))
+        self.assertTrue(query.endswith('&is_upgrade_user=0&is_activated=0'))
+        self.assertNotIn('os_api', query)
+        self.assertEqual(activation['headers']['x-tt-request-tag'], 't=0;n=0')
+        self.assertTrue(pt.ios_activated(DEVICE, '46.5.0', 'App Store'))
         self.assertEqual((dsign['method'], urlsplit(dsign['url']).path), ('POST', '/service/2/dsign/'))
         self.assertEqual(parse_qsl(urlsplit(dsign['url']).query)[:2], [('tt_data', 'a'), ('from', 'normal')])
         self.assertEqual((dsign['headers']['Content-Type'], dsign['headers']['aid'],
@@ -400,7 +482,7 @@ class IOSRequestTests(AndroidRequestTests):
         self.assertEqual(batch.call_count, 1)
         self.assertEqual([urlsplit(entry['url']).path for entry in batch.call_args.args[0]],
                          ['/passport/token/beat/v2/', '/webcast/room/create/'])
-        self.assertEqual(single.call_count, 2)   # the dsign sign-up and the ping
+        self.assertEqual(single.call_count, 3)   # the dsign sign-up, the activation and the ping
         self.assertEqual(dict(parse_qsl(urlsplit(beat['url']).query))['first_beat'], '1')
         self.assertIn('tt-device-guard-client-data', beat['headers'])
         self.assertEqual(create['headers']['x-Tt-Token'], 'issued')   # sent after the beat

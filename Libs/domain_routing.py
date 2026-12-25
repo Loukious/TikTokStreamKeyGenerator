@@ -251,6 +251,10 @@ def _extract_strategy_maps(response_json):
 
 
 def _tnc_discovery_params(session):
+    if getattr(session, '_tiktok_tnc_exact', False):
+        # The app's own query, then the attempt's source: 1 at startup, 3 for its polling timer; delay 0.
+        first = not getattr(session, '_tiktok_tnc_sent', False)
+        return {**session._tiktok_tnc_params, 'tnc_src': '1' if first else '3', 'delay': '0'}
     overrides = getattr(session, '_tiktok_tnc_params', None)
     params = dict(overrides if overrides is not None else TNC_DISCOVERY_PARAMS)
     if overrides is None:
@@ -266,7 +270,10 @@ def _tnc_discovery_params(session):
 
 def _fetch_strategy_maps(session, timeout):
     headers = build_common_headers(session)
-    if getattr(session, '_tiktok_tnc_params', None) is not None:
+    own_headers = getattr(session, '_tiktok_tnc_headers', None)
+    if own_headers is not None:
+        headers = own_headers()
+    elif getattr(session, '_tiktok_tnc_params', None) is not None:
         # The mobile session sends only explicit cookies (see Stream.__init__).
         cookie = "; ".join(f"{name}={value}" for name in ("store-country-code", "store-idc", "tt-target-idc")
                            if (value := _session_cookie_value(session, name)))
@@ -274,12 +281,18 @@ def _fetch_strategy_maps(session, timeout):
             headers["cookie"] = cookie
     for endpoint in _tnc_discovery_endpoints(session):   # None when no endpoint answers
         try:
-            response = session.get(
-                endpoint,
-                params=_tnc_discovery_params(session),
-                headers=headers,
-                timeout=timeout,
-            )
+            if getattr(session, '_tiktok_tnc_exact', False):
+                from Libs.client_profiles import ios_query   # the C++ client writes the query raw
+                query = ios_query(_tnc_discovery_params(session))
+                session._tiktok_tnc_sent = True
+                response = session.get(endpoint + '?' + query, headers=headers, timeout=timeout)
+            else:
+                response = session.get(
+                    endpoint,
+                    params=_tnc_discovery_params(session),
+                    headers=headers,
+                    timeout=timeout,
+                )
             response.raise_for_status()
             strategy_maps = _extract_strategy_maps(response.json())
             mobile = getattr(session, '_tiktok_tnc_params', None) is not None
@@ -422,6 +435,9 @@ def _authenticated_idc_segment(session):
 
 
 def _tnc_discovery_endpoints(session):
+    own = getattr(session, '_tiktok_tnc_endpoints', None)
+    if own:
+        return tuple(own)
     if (TNC_DISCOVERY_ENDPOINTS != _DEFAULT_TNC_DISCOVERY_ENDPOINTS
             or getattr(session, "_tiktok_tnc_params", None) is not None):
         return TNC_DISCOVERY_ENDPOINTS

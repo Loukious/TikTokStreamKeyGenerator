@@ -293,6 +293,39 @@ def ios_device_values(device_id, model):
         return dict(values)
 
 
+def ios_install_id(device_id):
+    """The install ID TikTok issued at this iOS device's latest registration ('' before one); the app adopts it."""
+    with _lock:
+        return str((_devices().get(str(device_id)) or {}).get('ios_install_id') or '')
+
+
+def set_ios_install_id(device_id, install_id):
+    with _lock:
+        entry = _entry(device_id)
+        if entry.get('ios_install_id') != str(install_id):
+            entry['ios_install_id'] = str(install_id)
+            _save()
+
+
+def ios_activated(device_id, version, channel):
+    """TTInstall's isDeviceActivated: the server said so for this version and channel."""
+    with _lock:
+        entry = _devices().get(str(device_id)) or {}
+        return entry.get('ios_activated') == f'{version}|{channel}'
+
+
+def set_ios_activated(device_id, version, channel, activated):
+    with _lock:
+        entry = _entry(device_id)
+        value = f'{version}|{channel}' if activated else None
+        if entry.get('ios_activated') != value:
+            if value:
+                entry['ios_activated'] = value
+            else:
+                entry.pop('ios_activated', None)
+            _save()
+
+
 def client_data(device_id, ticket, path, timestamp):
     """tt-ticket-guard-client-data: Base64 of ClientData in Gson's field order, signed with the device key."""
     from Crypto.Hash import SHA256
@@ -337,9 +370,10 @@ def store_device_token(device_id, token, sign):
         _save()
 
 
-def dsign_due(device_id):
-    """True when the device has no device token and no sign-up was tried in the last 300 seconds; marks it tried."""
-    if not signups_enabled or device_token(device_id)[0]:
+def dsign_due(device_id, *, force=False):
+    """True when the device has no device token (or force: iOS signs up again after each registration) and no
+    sign-up was tried in the last 300 seconds; marks it tried."""
+    if not signups_enabled or (device_token(device_id)[0] and not force):
         return False
     with _lock:
         last = _dsign_attempts.get(str(device_id))

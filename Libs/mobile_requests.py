@@ -119,3 +119,52 @@ def create_room_form(record, *, title, hashtag_id, game_tag_id='0', gen_replay=T
         return form
     # Android builds the create form in a HashMap too.
     return java_hashmap_order(form)
+
+
+def decode_protobuf_status_response(body):
+    """A LIVE API reply in protobuf (asked for with response-format: protobuf), as the JSON reply's shape.
+
+    The envelope (Android's ProtoResponse, the same server): 1 header {1 status_code, 2/3/4/6 strings, 5 now},
+    2 body. The body is UpdateStatusResponse {1 data {1 end_reason, 2 status_not_match, 3 go_live_distribution}},
+    what ping/anchor and stream_status answer. Which header string is the error message is not established;
+    the first non-empty one is used as data.message on an error.
+    """
+    from Libs.live_chat import fields
+
+    def first(record, key, default=None):
+        values = record.get(key)
+        return values[-1] if values else default
+
+    envelope = fields(bytes(body or b''))
+    header_raw = first(envelope, 1)
+    if not isinstance(header_raw, (bytes, bytearray)):
+        raise ValueError('protobuf reply has no header')
+    header = fields(bytes(header_raw))
+    status = first(header, 1)
+    if not isinstance(status, int):
+        raise ValueError('protobuf reply has no status code')
+    if status >= 1 << 63:
+        status -= 1 << 64
+    result = {'status_code': status, 'extra': {'now': first(header, 5, 0)}, 'data': {}}
+    inner = first(envelope, 2, b'')
+    if isinstance(inner, (bytes, bytearray)) and inner:
+        data_raw = first(fields(bytes(inner)), 1, b'')
+        if isinstance(data_raw, (bytes, bytearray)):
+            data = fields(bytes(data_raw))
+            for number, name in ((1, 'end_reason'), (2, 'status_not_match'), (3, 'go_live_distribution')):
+                if isinstance(first(data, number), int):
+                    result['data'][name] = first(data, number)
+    if status != 0:
+        for number in (2, 3, 4, 6):
+            text = first(header, number, b'')
+            if isinstance(text, (bytes, bytearray)) and text:
+                result['data']['message'] = bytes(text).decode('utf-8', errors='replace')
+                break
+    return result
+
+
+def ios_status_form(fields):
+    """A TikTok iOS LIVE POST form (HTSLiveApiRequest): its keys sorted, AFNetworking-style percent escaping
+    (unreserved characters, '/' and '?' stay)."""
+    from urllib.parse import quote
+    return '&'.join(f'{key}={quote(str(value), safe="-._~/?")}' for key, value in sorted(fields.items())).encode()

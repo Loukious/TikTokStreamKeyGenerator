@@ -260,6 +260,106 @@ def ios_user_agent(record):
     return f"TikTok {shown} ({device}; iOS {fp.get('os_version') or '18.0'}; {locale}) Cronet"
 
 
+# TikTok iOS 46.5.0's LIVE SDK (IESLiveMTKit Config.plist IESLiveSDKVersion; effect SDK constant).
+IOS_EFFECT_SDK_VERSION = '22.0.0'
+# NSURL's URLQueryAllowedCharacterSet: the app appends values raw, and only characters a URL cannot hold get escaped.
+_IOS_QUERY_SAFE = "-._~!$'()*+,;:@/?"
+
+
+def _ios_screen_width(resolution):
+    try:
+        return str(min(int(part) for part in str(resolution).split('*')))
+    except ValueError:
+        return ''
+
+
+# Parameters callers carry from the desktop or Android clients that TikTok iOS's builders never add.
+IOS_FOREIGN_PARAMS = frozenset((
+    'version_name', 'manifest_version_code', 'update_version_code', 'ttnet_version', 'cronet_version', 'android_id',
+    'clientudid', 'device_brand', 'resolution', 'dpi', 'live_mode', 'install_id', 'live_studio', 'multi_stream_scene',
+    'multi_stream_source', 'priority_region', 'timezone_name', 'vid', 'device_token', 'webcast_sdk_version', 'os',
+    'ssmix', '_rticket', 'ts', 'host_abi', 'region', 'js_sdk_version', 'timezone_offset', 'ab_version',
+    'webcast_locale', 'webcast_language', 'current_network_quality_info', 'effect_sdk_version', 'pass-route',
+    'pass-region'))
+
+
+def ios_common_params(record, *, device_id, install_id, region='', webcast=False):
+    """TikTok iOS 46.5.0's common parameters (AWENetworkCommonParamUtilites: the static part, then the dynamic
+    part), and on LIVE requests the LIVE SDK's own set on top (IESLiveHTTPClientWrapper buildSafeCommonParams).
+
+    The app takes them from NSDictionaries, so their order in the URL is not fixed by its code; they keep the
+    order the app adds them in. region: the account's region, for op_region, account_region, residence and
+    current_region (which the app takes from its account and settings). No IDFA (tracking not authorised: uoo 1).
+    """
+    version = str(record.get('app_version', IOS_APP_VERSION))
+    fp = record.get('fingerprint') if isinstance(record.get('fingerprint'), dict) else {}
+    ids = record.get('identifiers') if isinstance(record.get('identifiers'), dict) else {}
+    language = str(fp.get('language') or 'en')
+    sys_region = str(fp.get('region') or 'US').upper()
+    account = str(region or '').upper()
+    channel = record.get('channel') or 'App Store'
+    params = {'channel': 'App Store' if channel == 'TestFlight_online' else channel, 'app_name': 'musical_ly', 'aid': '1233',
+              'version_code': version}
+    if IOS_BUNDLE_VERSIONS.get(version):
+        params['build_number'] = IOS_BUNDLE_VERSIONS[version]
+    params.update(device_platform=mobile_platform(record), os_version=str(fp.get('os_version') or '18.0'),
+                  device_type=str(fp.get('model') or ''), os_api='18',
+                  screen_width=_ios_screen_width(fp.get('resolution', '')), app_version=version,
+                  mcc_mnc=str(fp.get('mcc_mnc') or ''), language=language, sys_region=sys_region)
+    if fp.get('carrier_region'):
+        params['carrier_region'] = str(fp['carrier_region']).upper()
+    if account:
+        params['op_region'] = account
+    params.update(ac='wifi')
+    if install_id:
+        params['iid'] = str(install_id)
+    params.update(device_id=str(device_id or ''), cdid=str(ids.get('cdid') or ''), app_language=language,
+                  locale=language, tz_name=str(fp.get('timezone_name') or 'Etc/UTC'),
+                  tz_offset=str(_timezone_offset(fp.get('timezone_name'), fp.get('tz_offset'))),
+                  account_region=account, residence=account, current_region=account, uoo='1', content_language='')
+    if ids.get('vendor_id') and not record.get('disable_idfv', False):
+        params['idfv'] = str(ids['vendor_id'])
+    if webcast:
+        params.update(webcast_sdk_version=_mobile_webcast_sdk_version(record, mobile_platform(record)),
+                      **{'pass-route': '0', 'pass-region': '0'}, effect_sdk_version=IOS_EFFECT_SDK_VERSION,
+                      webcast_language=language, webcast_locale=language,
+                      current_network_quality_info=_network_quality(device_id))
+        if not params['webcast_sdk_version']:
+            params.pop('webcast_sdk_version')
+    return params
+
+
+# TikTok iOS 46.5.0's TTNet: the TNC host (AWEAppURLConfiguration firstHostForTTNetwork) and versions it reports.
+IOS_TNC_ENDPOINTS = ('https://tnc-boot.tiktokv.com/get_domains/v4/',)
+IOS_TNC_VERSIONS = {'cronet_version': '3a9f3ddf_2026-06-25', 'ttnet_version': '4.2.243.24-tiktok'}
+
+
+def ios_tnc_params(record):
+    """The iOS TNC request's query (tt_app_info GetCommonParameters): fixed keys in a fixed order, each only with a
+    value; regions lowercased; then the Cronet and TTNet versions (the attempt's tnc_src and delay follow)."""
+    common = ios_common_params(record, device_id=record.get('device_id', ''), install_id=record.get('install_id', ''))
+    params = {}
+    for key in ('aid', 'device_id', 'device_platform', 'version_code', 'channel', 'region', 'sys_region',
+                'carrier_region', 'update_version_code', 'user_id', 'ac', 'device_type', 'app_name', 'os_version'):
+        value = str(common.get(key) or '')
+        if value:
+            params[key] = value.lower() if key in ('region', 'sys_region', 'carrier_region') else value
+    params.update(IOS_TNC_VERSIONS)
+    return params
+
+
+def ios_query(params):
+    """A query as the iOS app writes it: key=value pairs with the values raw (only characters a URL cannot hold
+    escaped); current_network_quality_info is URL-encoded beforehand (btd_stringByURLEncode)."""
+    from urllib.parse import quote
+    parts = []
+    for key, value in (params.items() if isinstance(params, dict) else params):
+        value = '' if value is None else str(value)
+        value = quote(value, safe='') if key == 'current_network_quality_info' else quote(value, safe=_IOS_QUERY_SAFE)
+        parts.append(f'{key}={value}')
+    return '&'.join(parts)
+
+
 def ios_request_params(record):
     """The minimal iOS profile verified in the 46.5.0 room-create probes.
 
@@ -272,7 +372,7 @@ def ios_request_params(record):
     for component in version.split('.'):
         code = code * 100 + int(component)
     return {'aid': '1233', 'app_name': 'musical_ly',
-            'device_platform': mobile_platform(record), 'channel': record.get('channel', 'TestFlight_online'),
+            'device_platform': mobile_platform(record), 'channel': 'App Store' if record.get('channel', 'TestFlight_online') == 'TestFlight_online' else record['channel'],
             'version_name': version, 'version_code': str(code)}
 
 
@@ -431,24 +531,9 @@ class ClientImplementation:
         platform = mobile_platform(self.record)
         webcast_sdk_version = _mobile_webcast_sdk_version(self.record, platform)
         if platform != 'android':
-            params = ios_request_params(self.record)
-            if webcast_sdk_version:
-                params['webcast_sdk_version'] = webcast_sdk_version
-            params.update(device_id=str(device_id), iid=str(install_id),
-                          language='en', app_language='en', webcast_language='en')
-            fp = self.record.get('fingerprint', {})
-            ids = self.record.get('identifiers', {})
-            for source, destination in (('os_version', 'os_version'), ('timezone_name', 'timezone_name')):
-                if fp.get(source):
-                    params[destination] = str(fp[source])
-            if ids.get('vendor_id') and not self.record.get('disable_idfv', False):
-                params['vid'] = ids['vendor_id']
-            if self.record.get('registration', {}).get('device_token'):
-                params['device_token'] = self.record['registration']['device_token']
-            region = country_code(priority_region)
-            if region:
-                params['priority_region'] = region
-            return params
+            # TikTok iOS's common parameters; requests to /webcast/ get the LIVE SDK's set (Stream does that).
+            return ios_common_params(self.record, device_id=device_id, install_id=install_id,
+                                     region=country_code(priority_region))
         params = android_common_params(self.record, device_id=device_id, install_id=install_id)
         params.update(self.record.get('request_params', {}))
         if webcast_sdk_version:

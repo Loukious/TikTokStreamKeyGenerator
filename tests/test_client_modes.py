@@ -290,7 +290,13 @@ class ModeTests(unittest.TestCase):
             with self.subTest(platform=platform, version=version, override=override):
                 record = mobile_record_defaults({'mobile_platform': platform, 'app_version': version,
                                                  'request_params': {'webcast_sdk_version': override}})
-                params = ClientImplementation('mobile', record).mobile_params(device_id='333', install_id='444')
+                if platform == 'android':
+                    params = ClientImplementation('mobile', record).mobile_params(device_id='333', install_id='444')
+                else:   # iOS: its LIVE SDK's set, on /webcast/ requests
+                    from Libs.client_profiles import ios_common_params
+                    params = ios_common_params(record, device_id='333', install_id='444', webcast=True)
+                    self.assertNotIn('webcast_sdk_version', ClientImplementation('mobile', record).mobile_params(
+                        device_id='333', install_id='444'))
                 self.assertEqual(params.get('webcast_sdk_version'), expected)
 
     def test_other_mobile_endpoints_sign_corrected_common_query(self):
@@ -359,17 +365,24 @@ class ModeTests(unittest.TestCase):
                                 'manifest_version_code': 'old', 'os_api': '37', 'live_mode': '6',
                                 'webcast_sdk_version': '4700'}, data=b'title=test')
                     query = parse_qs(urlsplit(sign.call_args.kwargs['url']).query)
+                    # TikTok iOS 46.5.0's builder: version_code is the short version, build_number CFBundleVersion.
                     self.assertEqual(query['device_platform'], [platform])
-                    self.assertEqual(query['version_name'], ['46.5.0'])
-                    self.assertEqual(query['version_code'], ['460500'])
-                    self.assertEqual(query['channel'], ['TestFlight_online'])
+                    self.assertNotIn('version_name', query)
+                    self.assertEqual((query['version_code'], query['app_version'], query['build_number']),
+                                     (['46.5.0'], ['46.5.0'], ['465010']))
+                    self.assertEqual((query['channel'], query['os_api'], query['uoo']), (['App Store'], ['18'], ['1']))
                     self.assertEqual(query['iid'], ['444'])
                     if path.startswith('passport/'):
                         self.assertNotIn('webcast_sdk_version', query)
+                        self.assertNotIn('effect_sdk_version', query)
                     else:
-                        self.assertEqual(query['webcast_sdk_version'], ['4560'])
-                    for key in ('os_api', 'manifest_version_code', 'ttnet_version', 'live_mode'):
+                        self.assertEqual((query['webcast_sdk_version'], query['effect_sdk_version']), (['4560'], ['22.0.0']))
+                        self.assertIn('current_network_quality_info', query)
+                    for key in ('manifest_version_code', 'ttnet_version', 'live_mode', 'priority_region', 'vid'):
                         self.assertNotIn(key, query)
+                    # The common parameters come first, the request's own after them.
+                    keys = [part.split('=')[0] for part in urlsplit(sign.call_args.kwargs['url']).query.split('&')]
+                    self.assertEqual(keys[:3], ['channel', 'app_name', 'aid'])
                     self.assertEqual(sign.call_args.kwargs['body'], b'title=test')
                     self.assertEqual(transport.call_args.kwargs['data'], b'title=test')
                     self.assertIn('iPad' if platform == 'ipad' else 'iPhone',
@@ -538,9 +551,10 @@ class ModeTests(unittest.TestCase):
         """iOS's TNC answers without dispatch rules: the first answer is taken and kept, not asked three times
         per host lookup."""
         from Libs import domain_routing as routing
-        calls = []
+        calls, sent_headers = [], []
         def get(url, **kwargs):
             calls.append(url)
+            sent_headers.append(kwargs.get('headers') or {})
             response = Mock(status_code=200, headers={})
             response.raise_for_status = lambda: None
             response.json = lambda: {'data': {'chromium_open': 1}, 'message': 'success'}
@@ -551,7 +565,20 @@ class ModeTests(unittest.TestCase):
             self.assertEqual(routing._get_strategy_maps(stream.s), [])
             routing._get_strategy_maps(stream.s)
             routing.resolve_host('api-va.tiktokv.com', stream.s)
-        self.assertEqual(len(calls), 1)
+            stream.s._tiktok_dispatch_cache = {}   # expired: the polling timer's refresh
+            routing._get_strategy_maps(stream.s)
+        self.assertEqual(len(calls), 2)
+        # TikTok iOS's TNC request: its host, tt_app_info's keys in order (regions lowercased), its versions.
+        first = urlsplit(calls[0])
+        self.assertEqual((first.netloc, first.path), ('tnc-boot.tiktokv.com', '/get_domains/v4/'))
+        self.assertRegex(first.query, r'^aid=1233&device_id=333&device_platform=iphone&version_code=46\.5\.0&'
+                         r'channel=App%20Store&sys_region=[a-z]+&ac=wifi&device_type=[^&]+&app_name=musical_ly&'
+                         r'os_version=[0-9.]+&cronet_version=3a9f3ddf_2026-06-25&ttnet_version=4\.2\.243\.24-tiktok&'
+                         r'tnc_src=1&delay=0$')
+        self.assertTrue(calls[1].endswith('&tnc_src=3&delay=0'))
+        self.assertEqual(sent_headers[0].get('sdk-version'), '2')
+        self.assertNotIn('accept', {name.lower() for name in sent_headers[0]})
+        self.assertTrue(sent_headers[0]['user-agent'].startswith('TikTok 46.5.0 rv:465010 (iPhone; iOS '))
         with gui.Stream(cookies_path=self.cookies, device_type='mobile', device_profile={
                 'device_id': '333', 'install_id': '444'}) as stream, \
              patch.object(stream.s, 'get', side_effect=OSError('offline')) as failing:
