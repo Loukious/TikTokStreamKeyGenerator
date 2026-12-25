@@ -400,6 +400,12 @@ class ClientImplementation:
         from Libs.signing_backend import frame_sign
         return frame_sign(payload, implementation=signing_implementation(self.kind, self.record), device_profile=self.record, **options)
 
+    def signature_headers_batch(self, entries):
+        """Several Android requests signed in one signing-API call (see signing_backend)."""
+        from Libs.signing_backend import signature_headers_batch
+        return signature_headers_batch(entries, self.aid, device_profile=self.record,
+                                       device_id=self.record.get('device_id'), install_id=self.record.get('install_id'))
+
     def signature_headers(self, timestamp, *, url, params=None, headers=None, body=None):
         from Libs.signing_backend import signature_headers
         return signature_headers(timestamp, self.aid, url=url, params=params, headers=headers,

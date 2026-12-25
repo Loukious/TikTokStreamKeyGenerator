@@ -1056,6 +1056,34 @@ class Stream:
 
         Returns the final URL, the exact body and the ordered headers.
         """
+        prepared = self._android_prepare(method, url, params, data, files, caller_headers)
+        signing = prepared['signing']
+        signed = self.client.signature_headers(signing['timestamp'], url=signing['url'], headers=signing['headers'],
+                                               body=signing['body'])
+        return self._android_finish(prepared, signed)
+
+    def _android_finish(self, prepared, signed, refresh=False):
+        """The final URL, wire body and ordered headers of a prepared Android request, with its signatures.
+
+        refresh: rebuild the cookie and passport headers (not covered by the signatures), for a request signed
+        before a beat went out, so it carries what the beat brought back, as a request sent after it does.
+        """
+        signed = {str(key).lower(): value for key, value in (signed or {}).items()}
+        if refresh:
+            jar = getattr(self.s.cookies, 'jar', self.s.cookies)
+            device_id = prepared['values']['device_id']
+            prepared['values'].update(
+                cookie=requests.cookies.get_cookie_header(jar, prepared['request']) or '',
+                passport=passport_token.request_headers(device_id, self._cookie_value('sessionid'), prepared['url'],
+                                                        prepared['signing']['timestamp']))
+        body = prepared['body']
+        if prepared['content_encoding'] == 'gzip' and body:
+            body = _java_gzip(body)
+        return (prepared['url'], body,
+                android_request_headers(**prepared['values'], stub=signed.get('x-ss-stub'), signatures=signed))
+
+    def _android_prepare(self, method, url, params, data, files, caller_headers):
+        """An Android request serialized as TTNet sends it, ready to sign (see _android_finish)."""
         caller = requests.structures.CaseInsensitiveDict(caller_headers)
         # Not sent by the Android app (webcast-ntp-t0 is LIVE Studio's), or set below.
         for key in ('webcast-ntp-t0', 'x-argus', 'x-gorgon', 'x-khronos', 'x-ladon', 'x-ss-stub', 'user-agent',
@@ -1091,12 +1119,9 @@ class Stream:
                       passport=passport_token.request_headers(device_id, self._cookie_value('sessionid'), url,
                                                               get_synced_unix_seconds()),
                       content_encoding=content_encoding, lead=lead)
-        signed = self.client.signature_headers(get_synced_unix_seconds(), url=url,
-                                               headers=android_request_headers(**values), body=body)
-        signed = {str(key).lower(): value for key, value in (signed or {}).items()}
-        if content_encoding == 'gzip' and body:
-            body = _java_gzip(body)
-        return url, body, android_request_headers(**values, stub=signed.get('x-ss-stub'), signatures=signed)
+        return {'url': url, 'body': body, 'values': values, 'content_encoding': content_encoding, 'request': prepared,
+                'signing': {'timestamp': get_synced_unix_seconds(), 'url': url,
+                            'headers': android_request_headers(**values), 'body': body}}
 
     def _android_response(self, url, response):
         """Keep the passport token an Android response carries, as the app's TokenFactory does."""
@@ -1137,17 +1162,65 @@ class Stream:
         except Exception as exc:
             print(f"Device-guard sign-up failed: {type(exc).__name__}")
 
-    def _passport_beat(self):
-        """The app's token beat: at the start of a run, then every 10 minutes while requests go out."""
+    def _mobile_request_params(self, url, params):
+        """A mobile request's query: the profile's common parameters with the request's own."""
+        common = self.client.mobile_params(device_id=self.client.record.get('device_id', ''),
+                                           install_id=self.client.record.get('install_id', ''))
+        params = {**common, **(params or {})}
+        # Version metadata must remain tied to the selected mobile profile,
+        # including callers carrying old PC/build-code query values.
+        for key in ('version_name', 'version_code', 'manifest_version_code', 'update_version_code'):
+            if key in common:
+                params[key] = common[key]
+            else:
+                params.pop(key, None)
+        path = urllib.parse.urlsplit(url).path
+        params.pop('webcast_sdk_version', None)
+        if path.startswith('/webcast/') and 'webcast_sdk_version' in common:
+            params['webcast_sdk_version'] = common['webcast_sdk_version']
+        elif common['device_platform'] == 'android':
+            for key in ANDROID_WEBCAST_ONLY_PARAMS:
+                params.pop(key, None)
+        params.update(aid=self.client.aid, device_id=self.client.record.get('device_id', ''),
+                      iid=self.client.record.get('install_id', ''), device_platform=common['device_platform'])
+        for key in ('install_id', 'live_studio', 'multi_stream_scene', 'multi_stream_source'):
+            params.pop(key, None)
+        if path.endswith('/webcast/room/create/') and str(params.get('live_mode')) == '6':
+            params = dual_create_params(params)
+        if common['device_platform'] in ('iphone', 'ipad'):
+            params.update(channel=common['channel'], app_name=common['app_name'])
+            for key in ('ttnet_version', 'cronet_version', 'android_id', 'clientudid',
+                        'device_brand', 'device_type', 'os_api', 'os_version', 'resolution', 'dpi', 'ac', 'cdid', 'live_mode'):
+                params.pop(key, None)
+            if common.get('os_version'):
+                params['os_version'] = common['os_version']
+        return params, common
+
+    def _due_beat(self):
+        """The app's token beat when one is due (start of a run, then every 10 minutes while requests go out),
+        prepared to be signed together with the request it goes out before: it costs no extra signing call."""
         device_id = str(self.client.record.get('device_id') or '')
         sessionid = self._cookie_value('sessionid')
         query = passport_token.beat_due(device_id, sessionid) if device_id else None
         if not query:
-            return
+            return None
         try:
             host = resolve_host(passport_token.BEAT_HOST, self.s) or passport_token.BEAT_HOST
-            payload = self._request_json('GET', f'https://{host}{passport_token.BEAT_PATH}', params=query, timeout=12)
-            passport_token.beat_done(device_id, sessionid, payload)
+            url = f'https://{host}{passport_token.BEAT_PATH}'
+            params, _ = self._mobile_request_params(url, query)
+            return {'device_id': device_id, 'sessionid': sessionid,
+                    'prepared': self._android_prepare('GET', url, android_param_order(params), None, None, {})}
+        except Exception as exc:
+            print(f"Token beat failed: {type(exc).__name__}")
+            return None
+
+    def _send_beat(self, beat, signed):
+        try:
+            url, _, headers = self._android_finish(beat['prepared'], signed)
+            response = self.s.request(method='GET', url=url, headers=headers, timeout=12, allow_redirects=False)
+            self._android_response(url, response)
+            payload = response.json() if response.status_code == 200 else None
+            passport_token.beat_done(beat['device_id'], beat['sessionid'], payload)
         except Exception as exc:
             print(f"Token beat failed: {type(exc).__name__}")
 
@@ -1172,44 +1245,27 @@ class Stream:
 
         mobile = self.client.kind == 'mobile'
         if mobile:
-            common = self.client.mobile_params(device_id=self.client.record.get('device_id', ''),
-                                               install_id=self.client.record.get('install_id', ''))
-            params = {**common, **(params or {})}
-            # Version metadata must remain tied to the selected mobile profile,
-            # including callers carrying old PC/build-code query values.
-            for key in ('version_name', 'version_code', 'manifest_version_code', 'update_version_code'):
-                if key in common:
-                    params[key] = common[key]
-                else:
-                    params.pop(key, None)
-            path = urllib.parse.urlsplit(url).path
-            params.pop('webcast_sdk_version', None)
-            if path.startswith('/webcast/') and 'webcast_sdk_version' in common:
-                params['webcast_sdk_version'] = common['webcast_sdk_version']
-            elif common['device_platform'] == 'android':
-                for key in ANDROID_WEBCAST_ONLY_PARAMS:
-                    params.pop(key, None)
-            params.update(aid=self.client.aid, device_id=self.client.record.get('device_id', ''),
-                          iid=self.client.record.get('install_id', ''), device_platform=common['device_platform'])
-            for key in ('install_id', 'live_studio', 'multi_stream_scene', 'multi_stream_source'):
-                params.pop(key, None)
-            if path.endswith('/webcast/room/create/') and str(params.get('live_mode')) == '6':
-                params = dual_create_params(params)
-            if common['device_platform'] in ('iphone', 'ipad'):
-                params.update(channel=common['channel'], app_name=common['app_name'])
-                for key in ('ttnet_version', 'cronet_version', 'android_id', 'clientudid',
-                            'device_brand', 'device_type', 'os_api', 'os_version', 'resolution', 'dpi', 'ac', 'cdid', 'live_mode'):
-                    params.pop(key, None)
-                if common.get('os_version'):
-                    params['os_version'] = common['os_version']
+            params, common = self._mobile_request_params(url, params)
             self._apply_live_studio_headers()
         if mobile and common['device_platform'] == 'android':
             self._activate_android()
+            beat = None
             if not getattr(self, '_in_device_signup', False):
                 self._device_guard_signup()
-                self._passport_beat()
-            url, data, request_headers = self._android_request(method, url, android_param_order(params), data, files,
-                                                               request_headers)
+                beat = self._due_beat()
+            prepared = self._android_prepare(method, url, android_param_order(params), data, files, request_headers)
+            if beat:
+                # One signing call for both: the beat costs the user no extra API request.
+                signed_beat, signed = self.client.signature_headers_batch([beat['prepared']['signing'],
+                                                                           prepared['signing']])
+                self._send_beat(beat, signed_beat)
+                refresh = True
+            else:
+                refresh = False
+                signing = prepared['signing']
+                signed = self.client.signature_headers(signing['timestamp'], url=signing['url'],
+                                                       headers=signing['headers'], body=signing['body'])
+            url, data, request_headers = self._android_finish(prepared, signed, refresh=refresh)
             params, files = None, None
         elif mobile:
             request_headers = dict(requests.structures.CaseInsensitiveDict(

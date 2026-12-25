@@ -265,6 +265,44 @@ def post_signature_items(items: list, *, implementation: str = "mobile", timeout
     return out
 
 
+def mobile_signature_payload(timestamp, aid, *, device_id, url, request_headers, body_base64, install_id,
+                             sdk_context=None, local_id=1877999593):
+    """The /signatures payload of one Android request (as signature_headers sends it)."""
+    payload = {"timestamp": int(_fallback_khronos(timestamp)), "aid": str(aid), "device_id": str(device_id or ""),
+               "license_id": int(local_id), "params": "", "stub": "", "implementation": "mobile", "url": url,
+               "headers": request_headers or {}, "body_base64": body_base64, "install_id": str(install_id or '')}
+    if sdk_context is not None:
+        payload['sdk_context'] = sdk_context
+    return payload
+
+
+def post_request_signature_items(payloads: list, *, timeout: int = 20) -> list[dict[str, str]]:
+    """/signatures/batch with several HTTP requests' signing payloads: one API call, signed headers per item.
+
+    Used to sign the token beat together with the request it goes out before, so it costs no extra call.
+    """
+    mobile_api_ready()
+    if not _should_use_api():
+        raise HostedSignerError("RapidAPI signer key is required for request signing", kind=SignerFailureKind.SUBSCRIPTION)
+    items = [{**payload, 'id': str(index)} for index, payload in enumerate(payloads)]
+    data, _, elapsed_ms = _post_signer_json({"implementation": "mobile", "items": items}, timeout=timeout,
+                                            path="signatures/batch")
+    signatures = data.get("signatures") if isinstance(data, dict) else None
+    if not isinstance(signatures, list) or len(signatures) != len(items):
+        raise HostedSignerError("RapidAPI signer returned an invalid signature batch")
+    out = []
+    for item in signatures:
+        try:
+            headers = _normalize_headers(item if isinstance(item, dict) else {})
+        except ValueError as exc:
+            raise HostedSignerError(str(exc)) from exc
+        if not headers.get('x-gorgon'):
+            raise HostedSignerError('Hosted API does not return mobile x-gorgon signatures yet.')
+        out.append(headers)
+    _log(f"path=/signatures/batch requests={len(items)} elapsed_ms={elapsed_ms}")
+    return out
+
+
 def _post_signatures(payload: dict, *, timeout: int = 20) -> dict[str, str]:
     data, status_code, elapsed_ms = _post_signer_json(payload, timeout=timeout)
     try:

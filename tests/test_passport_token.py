@@ -134,6 +134,35 @@ class PassportTokenTests(unittest.TestCase):
         self.assertEqual(pt.token(DEVICE, 's'), '')
 
 
+class BatchSigningTests(unittest.TestCase):
+    def test_two_requests_cost_one_signing_call_with_their_own_sdk_states(self):
+        from Libs import signing_backend, signers, sdk_session
+        calls = []
+        def post(payload, **kwargs):
+            calls.append((payload, kwargs))
+            return {'signatures': [{'id': item['id'], 'headers': {'x-gorgon': 'g%s' % item['id'], 'x-khronos': '1',
+                                                                  'x-ladon': 'l', 'x-argus': 'a'}} for item in payload['items']]}, 200, 5
+        states = iter([{'session_start': 1, 'request_index': 7}, {'session_start': 1, 'request_index': 8}])
+        record = {'device_id': DEVICE, 'install_id': '7100000000000000008'}
+        with patch.object(signing_backend, 'is_development', return_value=False), \
+             patch.object(signing_backend, 'signing_implementation', return_value='mobile'), \
+             patch.object(sdk_session, 'applies', return_value=True), patch.object(sdk_session, 'ensure'), \
+             patch.object(sdk_session, 'next_state', side_effect=lambda *_: next(states)), \
+             patch.object(signers, 'mobile_api_ready'), patch.object(signers, '_should_use_api', return_value=True), \
+             patch.object(signers, '_post_signer_json', side_effect=post):
+            out = signing_backend.signature_headers_batch(
+                [{'timestamp': 1798000000, 'url': 'https://a.tiktokv.com/passport/token/beat/v2/?x=1', 'headers': {'User-Agent': 'ua'}, 'body': None},
+                 {'timestamp': 1798000000, 'url': 'https://a.tiktokv.com/webcast/room/create/?x=1', 'headers': {}, 'body': b'b'}],
+                '1233', device_profile=record, device_id=DEVICE, install_id='7100000000000000008')
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][1].get('path'), 'signatures/batch')
+        items = calls[0][0]['items']
+        self.assertEqual([item['sdk_context']['sdk_state']['request_index'] for item in items], [7, 8])
+        self.assertEqual([item['implementation'] for item in items], ['mobile', 'mobile'])
+        self.assertEqual(items[1]['body_base64'], base64.b64encode(b'b').decode())
+        self.assertEqual([headers['x-gorgon'] for headers in out], ['g0', 'g1'])
+
+
 class AndroidRequestTests(unittest.TestCase):
     def setUp(self):
         import TiktokStreamKeyGenerator as gui
@@ -156,8 +185,7 @@ class AndroidRequestTests(unittest.TestCase):
             sent.append(kwargs)
             beat = '/passport/token/beat/v2/' in kwargs['url']
             dsign = '/service/2/dsign/' in kwargs['url']
-            response = Mock(status_code=200, headers={} if dsign else {'X-Tt-Token': 'issued' if beat else 'renewed'},
-                            text='{}')
+            response = Mock(status_code=200, headers={'X-Tt-Token': 'issued'} if beat else {}, text='{}')
             response.json.return_value = ({'message': 'success', 'tt-device-guard-server-data': server_data}
                                           if '/service/2/dsign/' in kwargs['url'] else {'data': {}, 'message': 'success'})
             return response
@@ -165,14 +193,26 @@ class AndroidRequestTests(unittest.TestCase):
         with gui.Stream(cookies_path=self.cookies, device_type='mobile',
                         device_profile={'device_id': DEVICE, 'install_id': '7100000000000000008'}) as stream, \
              patch.object(pt, 'beats_enabled', True), patch.object(pt, 'signups_enabled', True), \
-             patch.object(stream.client, 'signature_headers', return_value={'x-gorgon': 'g'}), \
+             patch.object(stream.client, 'signature_headers', return_value={'x-gorgon': 'g'}) as single, \
+             patch.object(stream.client, 'signature_headers_batch', side_effect=lambda entries: [{'x-gorgon': 'g'}] * len(entries)) as batch, \
              patch.object(stream, '_activate_android'), patch.object(stream, 'save_cookies'), \
              patch.object(gui, 'resolve_host', return_value='api16-normal-useast5.tiktokv.us'), \
              patch.object(gui, '_audit_webcast_request'), patch.object(stream.s, 'request', side_effect=respond), \
              patch('Libs.sdk_session.dsign_body', return_value=dsign_json):
             stream._request_json('POST', 'https://webcast16-normal-useast5.tiktokv.us/webcast/room/create/',
                                  params={'title': 't'}, data={'title': 't'})
-        dsign, beat, create = sent
+            token_after_beat = pt.token(DEVICE, 'fixture-session')
+            stream._request_json('POST', 'https://webcast16-normal-useast5.tiktokv.us/webcast/room/create/',
+                                 params={'title': 't'}, data={'title': 't'})
+        dsign, beat, first, create = sent
+        self.assertEqual(token_after_beat, 'issued')
+        # Signed with the beat, sent after it: it carries the token the beat brought back.
+        self.assertEqual(first['headers'].get('X-Tt-Token'), 'issued')
+        # The beat was signed together with room create: one signing call for both.
+        self.assertEqual(batch.call_count, 1)
+        self.assertEqual([urlsplit(entry['url']).path for entry in batch.call_args.args[0]],
+                         ['/passport/token/beat/v2/', '/webcast/room/create/'])
+        self.assertEqual(single.call_count, 2)   # the dsign sign-up and the second room create
         # The sign-up: TTNet's gzipped JSON, the app's own headers ahead of the common ones.
         self.assertEqual((dsign['method'], urlsplit(dsign['url']).path), ('POST', '/service/2/dsign/'))
         self.assertEqual(parse_qsl(urlsplit(dsign['url']).query)[:2], [('from', 'normal'), ('from_error', 'normal')])
@@ -202,7 +242,7 @@ class AndroidRequestTests(unittest.TestCase):
         # TokenFactory's headers sit where TTNet puts them: after x-tt-pba-encode, before oec-cs-si-a.
         self.assertLess(names.index('x-tt-pba-encode'), names.index('tt-ticket-guard-public-key'))
         self.assertLess(names.index('passport-sdk-version'), names.index('oec-cs-si-a'))
-        self.assertEqual(pt.token(DEVICE, 'fixture-session'), 'renewed')
+        self.assertEqual(pt.token(DEVICE, 'fixture-session'), 'issued')
 
 
 if __name__ == '__main__':
