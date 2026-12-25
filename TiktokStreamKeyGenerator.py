@@ -3705,7 +3705,8 @@ class MobileBroadcastOptions(QWidget):
         self.platform_combo = QComboBox()
         for label, value in MOBILE_PLATFORMS:
             self.platform_combo.addItem(label, value)
-        self.platform_combo.setToolTip('Each platform keeps its own device IDs and local installation profile. iPhone/iPad use native iOS request and frame signing.')
+        self.platform_combo.setToolTip('Each platform keeps its own device IDs and local installation profile. iPhone/iPad use native iOS request and frame signing.\n'
+                                       'iPhone/iPad are untested: they follow TikTok iOS 46.5.0 from static analysis and have not been tried on a LIVE yet.')
         platform_row.addWidget(self.platform_combo, 1)
         layout.addLayout(platform_row)
         self.platform_combo.currentIndexChanged.connect(self.on_changed)

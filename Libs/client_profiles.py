@@ -5,7 +5,8 @@ from Libs import client_versions
 from Libs.region_context import country_code
 
 
-MOBILE_PLATFORMS = (('Android', 'android'), ('iPhone', 'iphone'), ('iPad', 'ipad'))
+# iOS follows TikTok iOS 46.5.0 from static analysis only; it has not been tested on a LIVE yet.
+MOBILE_PLATFORMS = (('Android', 'android'), ('iPhone (untested)', 'iphone'), ('iPad (untested)', 'ipad'))
 IOS_APP_VERSION = '46.5.0'
 # CFBundleVersion of each pinned iOS release (the User-Agent's rv:).
 IOS_BUNDLE_VERSIONS = {'46.5.0': '465010'}
