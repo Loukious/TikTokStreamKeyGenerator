@@ -247,3 +247,169 @@ class AndroidRequestTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+IOS = {'device_id': DEVICE, 'install_id': '7100000000000000008', 'mobile_platform': 'iphone'}
+
+
+def _verify(public_b64, content, signature_b64):
+    point = base64.b64decode(public_b64)
+    key = ECC.import_key(point, curve_name='P-256')
+    DSS.new(key, 'fips-186-3', encoding='der').verify(SHA256.new(content.encode()), base64.b64decode(signature_b64))
+
+
+class IOSPassportTests(unittest.TestCase):
+    """TikTok iOS 46.5.0 (static analysis of MusicallyCore)."""
+    def setUp(self):
+        self.folder = tempfile.mkdtemp(prefix='passport-token-test-')
+        p = patch.object(pt, '_path', lambda: os.path.join(self.folder, 'passport_tokens.json'))
+        p.start()
+        self.addCleanup(p.stop)
+        pt.reset()
+        self.addCleanup(pt.reset)
+
+    def test_token_headers_go_to_the_ios_token_domains_over_https_only(self):
+        for url in ('https://api16-normal-c-useast2a.tiktokv.com/webcast/room/ping/anchor/',
+                    'https://www.tiktok.com/x/', 'https://a.byteoversea.com/x/'):
+            self.assertEqual(pt.ios_request_headers(DEVICE, 's', url, 1),
+                             [('sdk-version', '2'), ('passport-sdk-version', '5.12.1')], url)
+        # Not in TikTok iOS's needTokenDomins (unlike Android's cookie hosts), or not HTTPS.
+        for url in ('https://webcast16-normal-useast5.tiktokv.us/webcast/room/ping/anchor/',
+                    'http://api-va.tiktokv.com/x/', 'https://example.com/x/'):
+            self.assertEqual(pt.ios_request_headers(DEVICE, 's', url, 1), [], url)
+
+    def test_passport_requests_carry_the_token_ticket_guard_and_device_guard(self):
+        pt.store_token(DEVICE, 's', 'held-token')
+        pt.store_device_token(DEVICE, '1|{"did":"%s"}' % DEVICE, 'dsig')
+        url = 'https://api-va.tiktokv.com/passport/account/info/v2/'
+        headers = dict(pt.ios_request_headers(DEVICE, 's', url, 1798000000))
+        self.assertEqual(headers['x-Tt-Token'], 'held-token')
+        self.assertNotIn('X-Tt-Token', headers)
+        self.assertEqual((headers['sdk-version'], headers['passport-sdk-version'], headers['passport-sdk-settings'],
+                          headers['passport-sdk-sign'], headers['tt-ticket-guard-version'],
+                          headers['tt-ticket-guard-iteration-version'], headers['tt-device-guard-iteration-version']),
+                         ('2', '5.12.1', 'x-tt-token', 'x-tt-token', '3', '1', '1'))
+        public = headers['tt-ticket-guard-public-key']
+        self.assertEqual(len(base64.b64decode(public)), 65)
+        raw = base64.b64decode(headers['tt-ticket-guard-client-data']).decode()
+        data = json.loads(raw)
+        # No ts_sign without one; the signed ticket is the x-Tt-Token the request carries.
+        self.assertEqual(set(data), {'timestamp', 'req_content', 'req_sign'})
+        self.assertEqual((data['timestamp'], data['req_content']), (1798000000, 'ticket,path,timestamp'))
+        _verify(public, 'ticket=held-token&path=/passport/account/info/v2/&timestamp=1798000000', data['req_sign'])
+        guard_raw = base64.b64decode(headers['tt-device-guard-client-data']).decode()
+        guard = json.loads(guard_raw)
+        self.assertEqual(set(guard), {'device_token', 'timestamp', 'req_content', 'dtoken_sign', 'dreq_sign'})
+        self.assertIn('\\/', guard_raw) if '/' in guard['device_token'] else None
+        _verify(public, 'device_token=%s&path=/passport/account/info/v2/&timestamp=%d'
+                % (guard['device_token'], guard['timestamp']), guard['dreq_sign'])
+        self.assertNotIn('/', guard_raw.replace('\\/', ''))   # NSJSONSerialization writes '/' as '\/'
+
+    def test_live_paths_get_use_ticket_data_without_a_ticket_and_no_device_guard(self):
+        url = 'https://webcast16-normal-useast5.tiktokv.us/webcast/room/create/'
+        headers = dict(pt.ios_request_headers(DEVICE, 's', url, 1798000000))
+        self.assertEqual(set(headers), {'tt-ticket-guard-iteration-version', 'tt-ticket-guard-version',
+                                        'tt-ticket-guard-public-key', 'tt-ticket-guard-client-data'})
+        data = json.loads(base64.b64decode(headers['tt-ticket-guard-client-data']))
+        _verify(headers['tt-ticket-guard-public-key'], 'ticket=&path=/webcast/room/create/&timestamp=1798000000',
+                data['req_sign'])
+        self.assertEqual(pt.ios_request_headers(DEVICE, 's', 'https://x.tiktokv.us/webcast/room/ping/anchor/', 1), [])
+        # Device guard: /passport/ (not popup/configuration) and the stats path.
+        self.assertIn('tt-device-guard-client-data',
+                      dict(pt.ios_request_headers(DEVICE, 's', 'https://x.tiktokv.us/aweme/v1/aweme/stats/', 1)))
+        self.assertNotIn('tt-device-guard-client-data', dict(pt.ios_request_headers(
+            DEVICE, 's', 'https://x.tiktokv.us/passport/popup/configuration/', 1)))
+
+    def test_the_ios_beat_writes_first_beat_as_a_number(self):
+        with patch.object(pt, 'beats_enabled', True):
+            self.assertEqual(pt.beat_due(DEVICE, 's', ios=True), {'scene': 'boot', 'first_beat': '1'})
+            pt.beat_done(DEVICE, 's', {'data': {}, 'message': 'success'})
+            pt.reset()
+            self.assertEqual(pt.beat_due(DEVICE, 's', ios=True)['first_beat'], '0')
+
+    def test_ios_retry_codes_drop_the_device_token_without_1005(self):
+        pt.store_device_token(DEVICE, 't', 'sig')
+        pt.observe(DEVICE, 's', 'https://api-va.tiktokv.com/passport/x/', {'tt-device-guard-result': '1005'}, ios=True)
+        self.assertEqual(pt.device_token(DEVICE), ('t', 'sig'))
+        pt.observe(DEVICE, 's', 'https://api-va.tiktokv.com/passport/x/', {'tt-device-guard-result': '1202'}, ios=True)
+        self.assertEqual(pt.device_token(DEVICE), ('', ''))
+
+    def test_the_dsign_request_and_generated_values(self):
+        from Libs.ios_device_gen import ios_dsign_request
+        import hashlib
+        values = pt.ios_device_values(DEVICE, 'iPhone15,4')
+        self.assertTrue(values['generated'])
+        self.assertEqual(pt.ios_device_values(DEVICE, 'iPhone15,4'), values)   # kept per device
+        request = ios_dsign_request(IOS, values)
+        self.assertEqual(request['params'], {'tt_data': 'a', 'from': 'normal'})
+        self.assertEqual(ios_dsign_request(IOS, values, scene='zti_server_err', from_error=1202)['params'],
+                         {'tt_data': 'a', 'from': 'zti_server_err', 'from_error': '1202'})
+        self.assertEqual(request['headers']['Content-Type'], 'application/octet-stream;tt-data=a')
+        self.assertEqual((request['headers']['aid'], request['headers']['x-tt-request-tag']), ('1233', 't=0;n=0'))
+        body = json.loads(request['json'])
+        self.assertEqual(list(body), ['device_id', 'install_id', 'aid', 'app_version', 'os', 'model',
+                                      'properties_version', 'device_properties', 'clientudid'])
+        self.assertEqual((body['aid'], body['os'], body['properties_version'], body['app_version']),
+                         (1233, 'iOS', 'ios-1.0', '46.5.0'))
+        sha = lambda text: hashlib.sha256(str(text).encode()).hexdigest()
+        props = body['device_properties']
+        self.assertEqual(props['device_model'], sha(body['model']))
+        self.assertEqual(props['memory_size'], sha(values['memory_size']))
+        self.assertEqual(set(props), {'disk_mount_id', 'device_model', 'disk_size', 'memory_size', 'resolution'})
+        self.assertGreater(len(request['body']), 32)
+        self.assertNotEqual(request['body'][:2], b'\x1f\x8b')   # wrapped (tt_data=a), not bare gzip
+
+    def test_ios_user_agent(self):
+        from Libs.client_profiles import ios_user_agent
+        self.assertEqual(ios_user_agent({'mobile_platform': 'iphone', 'app_version': '46.5.0',
+                                         'fingerprint': {'os_version': '18.0', 'language': 'en', 'region': 'US'}}),
+                         'TikTok 46.5.0 rv:465010 (iPhone; iOS 18.0; en_US) Cronet')
+        self.assertIn('(iPad; iOS', ios_user_agent({'mobile_platform': 'ipad', 'app_version': '46.5.0'}))
+
+
+class IOSRequestTests(AndroidRequestTests):
+    def test_room_create_signs_up_beats_first_then_carries_the_tokens(self):
+        gui = self.gui
+        sent = []
+        server_data = base64.b64encode(json.dumps({'device_token': '1|{"did":"%s"}' % DEVICE,
+                                                   'dtoken_sign': 'sig'}).encode()).decode()
+        def respond(**kwargs):
+            sent.append(kwargs)
+            beat = '/passport/token/beat/v2/' in kwargs['url']
+            dsign = '/service/2/dsign/' in kwargs['url']
+            headers = {'x-Tt-Token': 'issued'} if beat else {'tt-device-guard-server-data': server_data} if dsign else {}
+            response = Mock(status_code=200, headers=headers, text='{}')
+            response.json.return_value = {'data': {}, 'message': 'success'}
+            return response
+        with gui.Stream(cookies_path=self.cookies, device_type='mobile', device_profile=dict(IOS)) as stream, \
+             patch.object(pt, 'beats_enabled', True), patch.object(pt, 'signups_enabled', True), \
+             patch.object(stream.client, 'signature_headers', return_value={'x-gorgon': 'g'}) as single, \
+             patch.object(stream.client, 'signature_headers_batch', side_effect=lambda entries: [{'x-gorgon': 'g'}] * len(entries)) as batch, \
+             patch.object(stream, 'save_cookies'), patch.object(gui, 'resolve_host', return_value='api-va.tiktokv.com'), \
+             patch.object(gui, '_audit_webcast_request'), patch.object(stream.s, 'request', side_effect=respond):
+            stream._request_json('POST', 'https://webcast16-normal-c-useast2a.tiktokv.com/webcast/room/create/',
+                                 params={'title': 't'}, data={'title': 't'})
+            stream._request_json('GET', 'https://webcast16-normal-c-useast2a.tiktokv.com/webcast/room/ping/anchor/')
+        dsign, beat, create, ping = sent
+        self.assertEqual((dsign['method'], urlsplit(dsign['url']).path), ('POST', '/service/2/dsign/'))
+        self.assertEqual(parse_qsl(urlsplit(dsign['url']).query)[:2], [('tt_data', 'a'), ('from', 'normal')])
+        self.assertEqual((dsign['headers']['Content-Type'], dsign['headers']['aid'],
+                          dsign['headers']['tt-device-guard-iteration-version']),
+                         ('application/octet-stream;tt-data=a', '1233', '1'))
+        self.assertEqual(pt.device_token(DEVICE)[1], 'sig')
+        self.assertEqual(batch.call_count, 1)
+        self.assertEqual([urlsplit(entry['url']).path for entry in batch.call_args.args[0]],
+                         ['/passport/token/beat/v2/', '/webcast/room/create/'])
+        self.assertEqual(single.call_count, 2)   # the dsign sign-up and the ping
+        self.assertEqual(dict(parse_qsl(urlsplit(beat['url']).query))['first_beat'], '1')
+        self.assertIn('tt-device-guard-client-data', beat['headers'])
+        self.assertEqual(create['headers']['x-Tt-Token'], 'issued')   # sent after the beat
+        self.assertIn('tt-ticket-guard-client-data', create['headers'])
+        for item in (beat, create, ping):
+            names = {name.lower() for name in item['headers']}
+            self.assertFalse(names & {'sdk_aid', 'x-ss-dp', 'accept', 'x-tt-token-sign'}, item['url'])
+            self.assertTrue(item['headers']['user-agent'].startswith('TikTok 46.5.0 rv:465010 (iPhone; iOS '))
+            self.assertRegex(item['headers']['x-tt-trace-id'], r'^00-[0-9a-f]{32}-[0-9a-f]{16}-01$')
+            self.assertEqual(item['headers']['sdk-version'], '2')
+        self.assertNotIn('content-type', {name.lower() for name in ping['headers']})
+        self.assertIn('Content-Type', create['headers'])

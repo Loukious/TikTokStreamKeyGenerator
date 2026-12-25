@@ -148,6 +148,37 @@ def prepare_ios_registration(record, *, host=REGISTRATION_HOSTS[0], encoding='tt
     return {**draft, 'body': raw}
 
 
+def ios_dsign_request(record, values, *, scene='normal', from_error=None):
+    """The device guard's sign-up (TTInstallDeviceZTIManager, POST /service/2/dsign/): its query, headers and body.
+
+    Body: TTInstall's JSON (getRequestBodyParamsForGetDToken) gzipped and wrapped as tt_data=a, as device
+    registration is. device_properties are SHA-256 hashes: of the root snapshot name (statfs "/" after
+    "com.apple.os.update-"), hw.machine, NSFileSystemSize, physicalMemory and the screen's "W*H" pixels; values
+    holds the generated ones (passport_token.ios_device_values). The caller adds the device-guard headers.
+    """
+    local = complete_ios_device_profile(record)
+    fp, ids = local['fingerprint'], local['identifiers']
+    sha = lambda text: hashlib.sha256(str(text).encode()).hexdigest()
+    body = {'device_id': str(local.get('device_id') or ''), 'install_id': str(local.get('install_id') or ''),
+            'aid': 1233, 'app_version': local['app_version'], 'os': 'iOS', 'model': fp['model'],
+            'properties_version': 'ios-1.0',
+            'device_properties': {'disk_mount_id': sha(values['snapshot']), 'device_model': sha(fp['model']),
+                                  'disk_size': sha(values['disk_size']), 'memory_size': sha(values['memory_size']),
+                                  'resolution': sha(fp['resolution'])}}
+    if not local.get('disable_idfv', False) and ids.get('vendor_id'):
+        body['clientudid'] = ids['vendor_id']
+    raw = json.dumps(body, separators=(',', ':'), ensure_ascii=False).replace('/', '\\/').encode()
+    from .mobile_log_encrypt_codec import tt_encrypt
+    compressed = gzip.compress(raw, compresslevel=6, mtime=0)
+    compressed = compressed[:9] + b'\x00' + compressed[10:]
+    params = {'tt_data': 'a', 'from': scene}
+    if from_error is not None:
+        params['from_error'] = str(int(from_error))
+    return {'params': params, 'body': tt_encrypt(compressed), 'json': raw,
+            'headers': {'Content-Type': 'application/octet-stream;tt-data=a', 'Accept': 'application/json',
+                        'Connection': 'keep-alive', 'aid': '1233', 'x-tt-request-tag': 't=0;n=0'}}
+
+
 def parse_ios_registration(response):
     if not isinstance(response, dict):
         raise ValueError('iOS registration response must be an object')

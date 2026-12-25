@@ -51,17 +51,20 @@ def signature_headers_batch(entries, aid='1233', *, device_profile, device_id=No
 
     Each request keeps its own security-SDK state (request index), in order, as separate calls would.
     """
-    if signing_implementation('mobile', device_profile) != 'mobile' or len(entries) == 1 or is_development():
+    implementation = signing_implementation('mobile', device_profile)
+    if implementation not in ('mobile', 'ios') or len(entries) == 1 or is_development():
         return [signature_headers(entry['timestamp'], aid, implementation='mobile', device_profile=device_profile,
                                   url=entry['url'], headers=entry['headers'], body=entry['body'],
                                   device_id=device_id, install_id=install_id) for entry in entries]
     from Libs import sdk_session
     from Libs.signers import mobile_signature_payload, post_request_signature_items
+    if implementation == 'ios':
+        device_profile = mobile_record_defaults(device_profile)
     base_context = (device_profile or {}).get('header_sdk')
     payloads = []
     for entry in entries:
         context = base_context
-        if sdk_session.applies(device_profile):
+        if implementation == 'mobile' and sdk_session.applies(device_profile):
             user_agent = next((v for k, v in (entry['headers'] or {}).items() if str(k).lower() == 'user-agent'), '')
             sdk_session.ensure(device_profile, user_agent)
             state = sdk_session.next_state(device_profile['device_id'])
@@ -71,7 +74,7 @@ def signature_headers_batch(entries, aid='1233', *, device_profile, device_id=No
         payloads.append(mobile_signature_payload(
             entry['timestamp'], aid, device_id=device_id, url=entry['url'], request_headers=entry['headers'],
             body_base64=base64.b64encode(body).decode() if body is not None else None, install_id=install_id,
-            sdk_context=context))
+            sdk_context=context, implementation=implementation))
     return post_request_signature_items(payloads)
 
 

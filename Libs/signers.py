@@ -266,10 +266,10 @@ def post_signature_items(items: list, *, implementation: str = "mobile", timeout
 
 
 def mobile_signature_payload(timestamp, aid, *, device_id, url, request_headers, body_base64, install_id,
-                             sdk_context=None, local_id=1877999593):
-    """The /signatures payload of one Android request (as signature_headers sends it)."""
+                             sdk_context=None, local_id=1877999593, implementation='mobile'):
+    """The /signatures payload of one Android or iOS request (as signature_headers sends it)."""
     payload = {"timestamp": int(_fallback_khronos(timestamp)), "aid": str(aid), "device_id": str(device_id or ""),
-               "license_id": int(local_id), "params": "", "stub": "", "implementation": "mobile", "url": url,
+               "license_id": int(local_id), "params": "", "stub": "", "implementation": implementation, "url": url,
                "headers": request_headers or {}, "body_base64": body_base64, "install_id": str(install_id or '')}
     if sdk_context is not None:
         payload['sdk_context'] = sdk_context
@@ -285,7 +285,8 @@ def post_request_signature_items(payloads: list, *, timeout: int = 20) -> list[d
     if not _should_use_api():
         raise HostedSignerError("RapidAPI signer key is required for request signing", kind=SignerFailureKind.SUBSCRIPTION)
     items = [{**payload, 'id': str(index)} for index, payload in enumerate(payloads)]
-    data, _, elapsed_ms = _post_signer_json({"implementation": "mobile", "items": items}, timeout=timeout,
+    data, _, elapsed_ms = _post_signer_json({"implementation": items[0].get('implementation', 'mobile'),
+                                             "items": items}, timeout=timeout,
                                             path="signatures/batch")
     signatures = data.get("signatures") if isinstance(data, dict) else None
     if not isinstance(signatures, list) or len(signatures) != len(items):

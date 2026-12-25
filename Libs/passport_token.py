@@ -20,6 +20,18 @@ after 300 seconds, as the app does.
 State per device: passport_tokens.json next to config.json, like the app's own storage. It holds the
 ticket-guard private key, the token, a short hash of the session it belongs to, whether the device's
 first beat happened, and the device token with the public key it was issued for.
+
+iOS (TikTok 46.5.0, MusicallyCore; static analysis, see LIFECYCLE notes): the same token, beat and keys, with
+the iOS SDKs' own values. TTAccountSessionXTTToken adds x-Tt-Token (that case), sdk-version 2 and
+passport-sdk-version 5.12.1 to HTTPS requests for its needTokenDomins (.tiktok.com, .byteoversea.com, .tiktokv.com,
+...). TTAccountTicketGuard adds, on /passport/, passport-sdk-settings/-sign: x-tt-token and the get-ticket headers
+(tt-ticket-guard-version 3, -iteration-version 1, public key), and on its token-guard paths (default config
+version 5: 17 prefixes, 144 paths) the use-ticket headers with client data. Its ticket is the x-Tt-Token the
+request carries (enable_sequential_use_ticket_req and enable_token_check_skip default on) and, without a
+ts_sign, the key is left out. The JSON is NSJSONSerialization's ('/' as '\\/'). TTInstall's device guard
+(Device-ZTI, on by default) signs up with an encrypted POST /service/2/dsign/ and sends
+tt-device-guard-client-data (dreq_sign) on /passport/ and /aweme/v1/aweme/stats/. The beat's first_beat is an
+NSNumber BOOL in the query: 1 or 0.
 """
 import base64
 import hashlib
@@ -54,6 +66,28 @@ GUARD_LIVE_PATHS = frozenset((
     '/webcast/room/share/', '/webcast/sub/contract/create/', '/webcast/sub/gift/contract_create/',
     '/webcast/user/relation/update/', '/webcast/wallet_api/diamond_buy/', '/webcast/wallet_api/diamond_buy_external/',
     '/webcast/wallet_api/diamond_exchange/', '/webcast/wallet_api_tiktok/withdraw/get_withdraw_version/'))
+
+# iOS 46.5.0: TikTok's needTokenDomins (TTAccountSessionXTTToken; a host matches by suffix) and the ticket
+# guard's default token_guard_config (TTKTicketGuardDefaultConfig, version 5): its prefixes and LIVE paths.
+IOS_TOKEN_DOMAINS = ('.tiktok.com', '.byteoversea.com', '.tiktokv.com', '.xzcs3zlph.com', '.mzfvozqybf.com',
+                     '.qfyf1toi.com')
+IOS_PASSPORT_SDK_VERSION = '5.12.1'
+IOS_GUARD_PREFIXES = ('/passport/', '/aweme/comment/', '/aweme/v1/comment/', '/aweme/v2/comment/', '/tiktok/upvote/',
+                      '/tiktok/v1/upvote/', '/tiktok/v2/upvote/', '/tiktok/bulletin/', '/aweme/v2/commit/',
+                      '/aweme/v1/commit/', '/aweme/commit/', '/tiktok/v1/im/', '/tiktok/v2/im/', '/tiktok/im/',
+                      '/aweme/v1/create/', '/aweme/v2/create/', '/aweme/create/')
+IOS_GUARD_LIVE_PATHS = frozenset((
+    '/webcast/envelope/rush/', '/webcast/envelope/send/', '/webcast/game_revenue/guess/bet/',
+    '/webcast/game_revenue/guess/claim_task_reward/', '/webcast/game_revenue/guess/create_guess/',
+    '/webcast/gift/send/', '/webcast/goody_bag/send/', '/webcast/goody_bag/signup/',
+    '/webcast/partnership/reward/drops_claim/', '/webcast/portal/send/', '/webcast/privilege/star_comment/purchase/',
+    '/webcast/room/chat/', '/webcast/room/create/', '/webcast/room/enter/', '/webcast/room/like/',
+    '/webcast/room/pin/', '/webcast/room/share/', '/webcast/sub/contract/create/', '/webcast/sub/gift/contract_create/',
+    '/webcast/user/relation/update/', '/webcast/wallet_api/diamond_buy/', '/webcast/wallet_api/diamond_buy_external/',
+    '/webcast/wallet_api/diamond_exchange/', '/webcast/wallet_api_tiktok/withdraw/get_withdraw_version/'))
+# TTInstall's device guard (Device-ZTI): its default path lists and retry_error_codes (no 1005 on iOS).
+IOS_DEVICE_GUARD_PATHS = frozenset(('/aweme/v1/aweme/stats/',))
+IOS_DSIGN_RETRY_CODES = frozenset((1003, 1103, 1202, 1203, 1204))
 
 DSIGN_PATH = '/service/2/dsign/'
 DSIGN_REST_SECONDS = 300
@@ -152,6 +186,111 @@ def shared_host(host):
 def guarded(path):
     path = path if path.endswith('/') else path + '/'
     return path in GUARD_LIVE_PATHS or path.startswith(GUARD_PREFIXES)
+
+
+def ios_token_host(url):
+    """An HTTPS URL whose host TikTok iOS sends its x-Tt-Token to."""
+    parts = urllib.parse.urlsplit(url)
+    host = '.' + str(parts.hostname or '').lower().rstrip('.')
+    return parts.scheme == 'https' and host.endswith(IOS_TOKEN_DOMAINS)
+
+
+def ios_guarded(path):
+    path = path if path.endswith('/') else path + '/'
+    return path in IOS_GUARD_LIVE_PATHS or path.startswith(IOS_GUARD_PREFIXES)
+
+
+def ns_json(data):
+    """JSON as NSJSONSerialization writes it with no options: compact, '/' escaped as '\\/'.
+
+    Its key order is NSDictionary's hash order, which static analysis does not give; the keys keep the order the
+    app adds them in (the server reads the JSON).
+    """
+    return json.dumps(data, separators=(',', ':'), ensure_ascii=False).replace('/', '\\/')
+
+
+def _sign(device_id, content):
+    from Crypto.Hash import SHA256
+    from Crypto.Signature import DSS
+    with _lock:
+        key = _key(device_id)
+    return base64.b64encode(DSS.new(key, 'fips-186-3', encoding='der').sign(SHA256.new(content.encode()))).decode()
+
+
+def ios_client_data(device_id, ticket, path, timestamp):
+    """iOS tt-ticket-guard-client-data (BDTGTicketManager): timestamp, req_content, req_sign; no ts_sign without one."""
+    data = {'timestamp': int(timestamp), 'req_content': 'ticket,path,timestamp',
+            'req_sign': _sign(device_id, f'ticket={ticket}&path={path}&timestamp={int(timestamp)}')}
+    return base64.b64encode(ns_json(data).encode()).decode()
+
+
+def ios_device_client_data(device_id, path, timestamp):
+    """iOS tt-device-guard-client-data (TTInstallDeviceZTIManager); without a device token its two keys are left out."""
+    token, sign = device_token(device_id)
+    data = {}
+    if token:
+        data['device_token'] = token
+    data.update(timestamp=int(timestamp), req_content='device_token,path,timestamp')
+    if sign:
+        data['dtoken_sign'] = sign
+    data['dreq_sign'] = _sign(device_id, f'device_token={token}&path={path}&timestamp={int(timestamp)}')
+    return base64.b64encode(ns_json(data).encode()).decode()
+
+
+def ios_request_headers(device_id, sessionid, url, timestamp):
+    """The iOS SDKs' headers for one request: TTAccount's token headers, the ticket guard's and the device guard's.
+
+    The app adds them through NSMutableURLRequest setValue:forHTTPHeaderField:; their order on the wire is not
+    established, so they keep the order the SDKs add them in.
+    """
+    parts = urllib.parse.urlsplit(url)
+    path = parts.path or '/'
+    slashed = path if path.endswith('/') else path + '/'
+    out = []
+    held = token(device_id, sessionid) if ios_token_host(url) else ''
+    if ios_token_host(url):   # TTAccountSessionXTTToken addXTokenToRequest:
+        if held:
+            out.append(('x-Tt-Token', held))
+        out += [('sdk-version', '2'), ('passport-sdk-version', IOS_PASSPORT_SDK_VERSION)]
+    # TTAccountTicketGuard's request filters (by path, on any host): get-ticket on /passport/, then use-ticket.
+    if slashed.startswith('/passport/'):
+        out += [('passport-sdk-settings', 'x-tt-token'), ('passport-sdk-sign', 'x-tt-token'),
+                ('tt-ticket-guard-version', '3'), ('tt-ticket-guard-iteration-version', '1'),
+                ('tt-ticket-guard-public-key', public_key(device_id))]
+    if ios_guarded(path):
+        use = {'tt-ticket-guard-iteration-version': '1', 'tt-ticket-guard-version': '3',
+               'tt-ticket-guard-public-key': public_key(device_id),
+               'tt-ticket-guard-client-data': ios_client_data(device_id, held, path, timestamp)}
+        out = [(name, use.pop(name)) if name in use else (name, value) for name, value in out]
+        out += list(use.items())
+    if (slashed.startswith('/passport/') and slashed not in DEVICE_GUARD_EXCLUDED) or slashed in IOS_DEVICE_GUARD_PATHS:
+        guard = {'tt-device-guard-iteration-version': '1', 'tt-ticket-guard-public-key': public_key(device_id)}
+        out = [(name, guard.pop(name)) if name in guard else (name, value) for name, value in out]
+        out += list(guard.items())
+        out.append(('tt-device-guard-client-data', ios_device_client_data(device_id, path, int(time.time()))))
+    return out
+
+
+# Memory and disk sizes by model, for the generated values below (GiB of RAM, GB of storage).
+_IOS_MEMORY_GIB = {'iPhone15,4': 6, 'iPhone14,5': 4, 'iPad14,8': 8}
+
+
+def ios_device_values(device_id, model):
+    """Per-device values for the device guard's hashed device properties that no profile holds: the root
+    volume's snapshot name and the disk and memory sizes. GENERATED once per device and kept (the app hashes
+    the real ones, so only their SHA-256 ever leaves); not taken from any phone."""
+    import secrets
+    with _lock:
+        entry = _entry(device_id)
+        values = entry.get('ios_device_values')
+        if not (isinstance(values, dict) and values.get('generated') and values.get('snapshot')):
+            memory = _IOS_MEMORY_GIB.get(str(model), 6) * 1024 ** 3 - secrets.randbelow(64) * 1024 ** 2
+            disk = 127_900_000_000 + secrets.randbelow(24_000) * 4096
+            values = {'generated': True, 'snapshot': secrets.token_hex(48).upper() + '@/dev/disk1s1',
+                      'disk_size': disk, 'memory_size': memory}
+            entry['ios_device_values'] = values
+            _save()
+        return dict(values)
 
 
 def client_data(device_id, ticket, path, timestamp):
@@ -258,9 +397,9 @@ def request_headers(device_id, sessionid, url, timestamp):
     return ordered
 
 
-def observe(device_id, sessionid, url, response_headers):
-    """Keep an X-Tt-Token the server sends on one of the app's cookie hosts."""
-    if not shared_host(urllib.parse.urlsplit(url).hostname):
+def observe(device_id, sessionid, url, response_headers, *, ios=False):
+    """Keep an X-Tt-Token the server sends on one of the app's cookie hosts (iOS: its token domains)."""
+    if not (ios_token_host(url) if ios else shared_host(urllib.parse.urlsplit(url).hostname)):
         return
     try:
         items = list((response_headers or {}).items())
@@ -274,7 +413,7 @@ def observe(device_id, sessionid, url, response_headers):
             guard = str(item or '').strip()
     if value:
         store_token(device_id, sessionid, value)
-    if guard.isdigit() and int(guard) in DSIGN_RETRY_CODES:
+    if guard.isdigit() and int(guard) in (IOS_DSIGN_RETRY_CODES if ios else DSIGN_RETRY_CODES):
         with _lock:
             entry = _entry(device_id)
             if entry.pop('device_token', None) is not None:
@@ -282,10 +421,11 @@ def observe(device_id, sessionid, url, response_headers):
                 _save()
 
 
-def beat_due(device_id, sessionid):
+def beat_due(device_id, sessionid, *, ios=False):
     """The beat's query when one is due (start of a run, then every 10 minutes), else None.
 
-    Marks the beat as sent, so concurrent requests don't send another.
+    Marks the beat as sent, so concurrent requests don't send another. iOS writes first_beat, an NSNumber BOOL,
+    as 1 or 0; Android as true or false.
     """
     session = session_hash(sessionid)
     if not session or not beats_enabled:
@@ -297,7 +437,8 @@ def beat_due(device_id, sessionid):
             return None
         _beats[(str(device_id), session)] = now
         first = not _entry(device_id).get('first_beat_done')
-    return {'scene': 'boot' if last is None else 'polling', 'first_beat': 'true' if first else 'false'}
+    flag = ('1' if first else '0') if ios else ('true' if first else 'false')
+    return {'scene': 'boot' if last is None else 'polling', 'first_beat': flag}
 
 
 def beat_done(device_id, sessionid, payload):

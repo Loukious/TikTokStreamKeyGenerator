@@ -98,6 +98,7 @@ from Libs.domain_routing import (
     resolve_host,
     resolve_webcast_base_url,
     studio_ttnet_headers,
+    ttnet_trace_id,
     resolve_webcast_host_candidates,
     update_ntp_from_response,
 )
@@ -760,10 +761,10 @@ class Stream:
 
     def _apply_live_studio_headers(self):
         if self.client.kind == 'mobile':
-            android = mobile_platform(self.client.record) == 'android'
+            # Neither app sends LIVE Studio's headers; mobile_headers() sets the platform's own.
             for key in list(self.s.headers):
-                if key.lower().startswith(('sec-ch-', 'sec-fetch-')) or (android and key.lower() in (
-                        'accept', 'accept-language', 'content-type', 'sdk_aid', 'x-ss-dp')):
+                if key.lower().startswith(('sec-ch-', 'sec-fetch-')) or key.lower() in (
+                        'accept', 'accept-language', 'content-type', 'sdk_aid', 'x-ss-dp'):
                     self.s.headers.pop(key, None)
             self.s.headers.update(self.client.mobile_headers())
             return self.client.record['app_version'], ''
@@ -1123,13 +1124,108 @@ class Stream:
                 'signing': {'timestamp': get_synced_unix_seconds(), 'url': url,
                             'headers': android_request_headers(**values), 'body': body}}
 
-    def _android_response(self, url, response):
-        """Keep the passport token an Android response carries, as the app's TokenFactory does."""
+    def _mobile_response(self, url, response):
+        """Keep the passport token a mobile response carries, as the app's token SDK does."""
         try:
             passport_token.observe(self.client.record.get('device_id', ''), self._cookie_value('sessionid'), url,
-                                   response.headers)
+                                   response.headers, ios=not self._is_android())
         except Exception as exc:
             print(f"Passport token not kept: {type(exc).__name__}")
+
+    _android_response = _mobile_response
+
+    def _sign_with_beat(self, beat, prepared):
+        """A prepared request's signatures, and a due beat's in the same signing call (then sent first).
+
+        Returns (signatures, refresh): refresh is set when a beat went out, so the request is finished with the
+        token it brought back.
+        """
+        signing = prepared['signing']
+        if beat:
+            # One signing call for both: the beat costs the user no extra API request.
+            signed_beat, signed = self.client.signature_headers_batch([beat['prepared']['signing'], signing])
+            self._send_beat(beat, signed_beat)
+            return signed, True
+        return self.client.signature_headers(signing['timestamp'], url=signing['url'], headers=signing['headers'],
+                                             body=signing['body']), False
+
+    def _ios_prepare(self, method, url, params, data, files, caller_headers):
+        """An iOS request serialized as TTNet sends it, ready to sign (see _ios_finish)."""
+        headers = requests.structures.CaseInsensitiveDict({**dict(self.s.headers), **dict(caller_headers or {})})
+        # Signatures and stubs of earlier requests, and what the app's SDKs add per request.
+        for key in ('x-argus', 'x-gorgon', 'x-khronos', 'x-ladon', 'x-ss-stub', 'x-tt-trace-id', 'webcast-ntp-t0',
+                    'cookie'):
+            headers.pop(key, None)
+        request = requests.Request(method, url, params=params, data=data, files=files, headers=dict(headers)).prepare()
+        body = request.body
+        if isinstance(body, str):
+            body = body.encode('utf-8')
+        elif body is not None and not isinstance(body, bytes):
+            raise TypeError('Mobile signing requires serialized request bytes')
+        if not body and method != 'POST':
+            request.headers.pop('Content-Type', None)
+        prepared = {'url': request.url, 'body': body, 'request': request, 'headers': dict(request.headers)}
+        self._ios_sdk_headers(prepared, get_synced_unix_seconds())
+        prepared['signing'] = {'timestamp': prepared['timestamp'], 'url': request.url,
+                               'headers': prepared['wire'], 'body': body}
+        return prepared
+
+    def _ios_sdk_headers(self, prepared, timestamp):
+        """The request's headers with the cookie and the iOS SDKs' token, ticket-guard and device-guard headers."""
+        jar = getattr(self.s.cookies, 'jar', self.s.cookies)
+        device_id = str(self.client.record.get('device_id') or '')
+        wire = dict(prepared['headers'])
+        cookie = requests.cookies.get_cookie_header(jar, prepared['request'])
+        if cookie:
+            wire['Cookie'] = cookie
+        if device_id:
+            for name, value in passport_token.ios_request_headers(device_id, self._cookie_value('sessionid'),
+                                                                  prepared['url'], timestamp):
+                wire[name] = value
+        prepared.update(wire=wire, timestamp=timestamp)
+
+    def _ios_finish(self, prepared, signed, refresh=False):
+        """The final URL, body and headers of a prepared iOS request with its signatures; TTNet's core then adds
+        x-tt-trace-id."""
+        if refresh:
+            self._ios_sdk_headers(prepared, prepared['timestamp'])
+        headers = dict(prepared['wire'])
+        headers.update({str(key).lower(): value for key, value in (signed or {}).items() if value})
+        trace = ttnet_trace_id(self.client.record.get('device_id', ''), self.client.aid)
+        if trace:
+            headers['x-tt-trace-id'] = trace
+        return prepared['url'], prepared['body'], headers
+
+    def _ios_device_guard_signup(self, scene='normal', from_error=None):
+        """TTInstall's device guard sign-up (POST /service/2/dsign/, encrypted body), for a device with no device
+        token. The token comes back in the tt-device-guard-server-data response header."""
+        record = self.client.record
+        device_id = str(record.get('device_id') or '')
+        if not device_id or not record.get('install_id') or not passport_token.dsign_due(device_id):
+            return
+        from Libs.ios_device_gen import ios_dsign_request
+        try:
+            values = passport_token.ios_device_values(device_id, (record.get('fingerprint') or {}).get('model'))
+            request = ios_dsign_request(record, values, scene=scene, from_error=from_error)
+            host = resolve_host('log-va.tiktokv.com', self.s) or 'log-va.tiktokv.com'
+            # The manager puts tt_data and from into the URL itself; TTNet appends its common parameters after.
+            url = f'https://{host}{passport_token.DSIGN_PATH}?' + urllib.parse.urlencode(request['params'])
+            params, _ = self._mobile_request_params(url, {})
+            headers = {**request['headers'], 'tt-device-guard-iteration-version': '1',
+                       'tt-ticket-guard-public-key': passport_token.public_key(device_id)}
+            prepared = self._ios_prepare('POST', url, params, request['body'], None, headers)
+            signed, _ = self._sign_with_beat(None, prepared)
+            url, body, headers = self._ios_finish(prepared, signed)
+            response = self.s.request(method='POST', url=url, data=body, headers=headers, timeout=15,
+                                      allow_redirects=False)
+            self._mobile_response(url, response)
+            issued = device_guard_server_data(response.headers.get('tt-device-guard-server-data'))
+            if issued:
+                passport_token.store_device_token(device_id, issued['device_token'], issued['dtoken_sign'])
+            else:
+                print('Device-guard sign-up was not confirmed')
+        except Exception as exc:
+            print(f"Device-guard sign-up failed: {type(exc).__name__}")
 
     def _device_guard_signup(self):
         """The app's device-guard sign-up (POST /service/2/dsign/), once per device, before its passport requests."""
@@ -1201,24 +1297,27 @@ class Stream:
         prepared to be signed together with the request it goes out before: it costs no extra signing call."""
         device_id = str(self.client.record.get('device_id') or '')
         sessionid = self._cookie_value('sessionid')
-        query = passport_token.beat_due(device_id, sessionid) if device_id else None
+        android = self._is_android()
+        query = passport_token.beat_due(device_id, sessionid, ios=not android) if device_id else None
         if not query:
             return None
         try:
             host = resolve_host(passport_token.BEAT_HOST, self.s) or passport_token.BEAT_HOST
             url = f'https://{host}{passport_token.BEAT_PATH}'
             params, _ = self._mobile_request_params(url, query)
-            return {'device_id': device_id, 'sessionid': sessionid,
-                    'prepared': self._android_prepare('GET', url, android_param_order(params), None, None, {})}
+            prepared = (self._android_prepare('GET', url, android_param_order(params), None, None, {}) if android
+                        else self._ios_prepare('GET', url, params, None, None, {}))
+            return {'device_id': device_id, 'sessionid': sessionid, 'prepared': prepared}
         except Exception as exc:
             print(f"Token beat failed: {type(exc).__name__}")
             return None
 
     def _send_beat(self, beat, signed):
         try:
-            url, _, headers = self._android_finish(beat['prepared'], signed)
+            finish = self._android_finish if self._is_android() else self._ios_finish
+            url, _, headers = finish(beat['prepared'], signed)
             response = self.s.request(method='GET', url=url, headers=headers, timeout=12, allow_redirects=False)
-            self._android_response(url, response)
+            self._mobile_response(url, response)
             payload = response.json() if response.status_code == 200 else None
             passport_token.beat_done(beat['device_id'], beat['sessionid'], payload)
         except Exception as exc:
@@ -1254,42 +1353,18 @@ class Stream:
                 self._device_guard_signup()
                 beat = self._due_beat()
             prepared = self._android_prepare(method, url, android_param_order(params), data, files, request_headers)
-            if beat:
-                # One signing call for both: the beat costs the user no extra API request.
-                signed_beat, signed = self.client.signature_headers_batch([beat['prepared']['signing'],
-                                                                           prepared['signing']])
-                self._send_beat(beat, signed_beat)
-                refresh = True
-            else:
-                refresh = False
-                signing = prepared['signing']
-                signed = self.client.signature_headers(signing['timestamp'], url=signing['url'],
-                                                       headers=signing['headers'], body=signing['body'])
+            signed, refresh = self._sign_with_beat(beat, prepared)
             url, data, request_headers = self._android_finish(prepared, signed, refresh=refresh)
             params, files = None, None
-        elif mobile:
-            request_headers = dict(requests.structures.CaseInsensitiveDict(
-                {**dict(self.s.headers), **request_headers}))
-            # Strip any signatures/stubs from earlier requests before serializing.
-            for key in list(request_headers):
-                if key.lower() in ('x-argus', 'x-gorgon', 'x-khronos', 'x-ladon', 'x-ss-stub'):
-                    request_headers.pop(key)
-            prepared = requests.Request(method, url, params=params, data=data, files=files,
-                                        headers=request_headers).prepare()
-            jar = getattr(self.s.cookies, 'jar', self.s.cookies)
-            cookie = requests.cookies.get_cookie_header(jar, prepared)
-            if cookie and 'Cookie' not in prepared.headers:
-                prepared.headers['Cookie'] = cookie
-            exact_body = prepared.body
-            if isinstance(exact_body, str):
-                exact_body = exact_body.encode('utf-8')
-            elif exact_body is not None and not isinstance(exact_body, bytes):
-                raise TypeError('Mobile signing requires serialized request bytes')
-            prepared.headers.update(self.client.signature_headers(
-                get_synced_unix_seconds(), url=prepared.url,
-                headers=dict(prepared.headers), body=exact_body))
-            url, params, data, files = prepared.url, None, exact_body, None
-            request_headers = dict(prepared.headers)
+        elif mobile:   # iOS
+            beat = None
+            if not getattr(self, '_in_device_signup', False):
+                self._ios_device_guard_signup()
+                beat = self._due_beat()
+            prepared = self._ios_prepare(method, url, params, data, files, request_headers)
+            signed, refresh = self._sign_with_beat(beat, prepared)
+            url, data, request_headers = self._ios_finish(prepared, signed, refresh=refresh)
+            params, files = None, None
         else:
             request_headers = self._studio_transport_headers(url, request_headers, data is not None or files)
             if params:
@@ -1317,8 +1392,8 @@ class Stream:
         if cancel is not None and cancel.is_set():
             raise TimeoutError('Account refresh was superseded.')
         update_ntp_from_response(t0_ms, response)
-        if mobile and common['device_platform'] == 'android':
-            self._android_response(url, response)
+        if mobile:
+            self._mobile_response(url, response)
         _audit_webcast_request(method, url, params, request_headers, response.status_code)
         try:
             self.save_cookies()

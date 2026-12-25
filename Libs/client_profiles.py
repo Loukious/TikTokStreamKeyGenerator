@@ -7,6 +7,8 @@ from Libs.region_context import country_code
 
 MOBILE_PLATFORMS = (('Android', 'android'), ('iPhone', 'iphone'), ('iPad', 'ipad'))
 IOS_APP_VERSION = '46.5.0'
+# CFBundleVersion of each pinned iOS release (the User-Agent's rv:).
+IOS_BUNDLE_VERSIONS = {'46.5.0': '465010'}
 IOS_SDK_VERSION = 'v05.02.09-ov-iOS'
 ANDROID_FRAME_SDK = {
     'sdk_version': 'v05.03.05-ov-android', 'rk_k': 0,
@@ -246,6 +248,18 @@ def mobile_platform(record):
     return platform
 
 
+def ios_user_agent(record):
+    """TTNetworkManagerChromium's defaultUserAgentString: "TikTok <version> rv:<CFBundleVersion> (<UIDevice model>;
+    iOS <version>; <locale identifier>) Cronet"."""
+    version = str(record.get('app_version', IOS_APP_VERSION))
+    build = IOS_BUNDLE_VERSIONS.get(version)
+    fp = record.get('fingerprint') if isinstance(record.get('fingerprint'), dict) else {}
+    locale = f"{fp.get('language') or 'en'}_{fp.get('region') or 'US'}"
+    device = 'iPad' if mobile_platform(record) == 'ipad' else 'iPhone'
+    shown = f'{version} rv:{build}' if build and build != version else version
+    return f"TikTok {shown} ({device}; iOS {fp.get('os_version') or '18.0'}; {locale}) Cronet"
+
+
 def ios_request_params(record):
     """The minimal iOS profile verified in the 46.5.0 room-create probes.
 
@@ -466,10 +480,8 @@ class ClientImplementation:
     def mobile_headers(self):
         platform = mobile_platform(self.record)
         if platform != 'android':
-            return {'user-agent': f'TikTok/{self.record.get("app_version", IOS_APP_VERSION)} ({"iPad" if platform == "ipad" else "iPhone"})',
-                    'accept': 'application/json', 'accept-language': 'en-US',
-                    'content-type': 'application/x-www-form-urlencoded; charset=UTF-8',
-                    'sdk_aid': self.aid, 'X-SS-DP': self.aid}
+            # TTNet's request serializer adds only the User-Agent; the Content-Type goes with a body (per request).
+            return {'user-agent': ios_user_agent(self.record), 'accept-language': 'en-US'}
         # The rest is per request (android_request_headers): TTNet sends no Accept, Accept-Language
         # or sdk_aid, and a Content-Type only with a body.
         return {'user-agent': self.android_user_agent()}
