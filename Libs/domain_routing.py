@@ -272,7 +272,7 @@ def _fetch_strategy_maps(session, timeout):
                            if (value := _session_cookie_value(session, name)))
         if cookie:
             headers["cookie"] = cookie
-    for endpoint in _tnc_discovery_endpoints(session):
+    for endpoint in _tnc_discovery_endpoints(session):   # None when no endpoint answers
         try:
             response = session.get(
                 endpoint,
@@ -282,8 +282,9 @@ def _fetch_strategy_maps(session, timeout):
             )
             response.raise_for_status()
             strategy_maps = _extract_strategy_maps(response.json())
-            if strategy_maps:
-                if getattr(session, '_tiktok_tnc_params', None) is not None:
+            mobile = getattr(session, '_tiktok_tnc_params', None) is not None
+            if strategy_maps or mobile:   # a mobile app takes TNC's answer, with or without dispatch rules
+                if mobile:
                     # TTNet keeps TNC's etag and A/B-test list (x-ss-etag, x-tt-tnc-abtest) and sends
                     # them on its websocket handshakes (x-tt-ext-info, x-tt-abtest).
                     session._tiktok_tnc_state = {'etag': response.headers.get('x-ss-etag', '') or '',
@@ -292,18 +293,20 @@ def _fetch_strategy_maps(session, timeout):
         except Exception:
             continue
 
-    return []
+    return None
 
 
 def _get_strategy_maps(session, timeout=12):
     if getattr(session, '_tiktok_tnc_params', None) is not None:
-        # Android dispatch must not reuse the global Windows cache.
+        # Mobile dispatch must not reuse the global Windows cache. An answer is kept for the cache's lifetime
+        # even without dispatch rules (as iOS's TNC answers), so host lookups don't ask TNC again each time.
         cache = getattr(session, '_tiktok_dispatch_cache', {})
-        if cache.get('strategy_maps') and time.time() - cache.get('fetched_at', 0) < _CACHE_TTL_SECONDS:
+        if 'strategy_maps' in cache and time.time() - cache.get('fetched_at', 0) < cache.get('ttl', _CACHE_TTL_SECONDS):
             return cache['strategy_maps']
         maps = _fetch_strategy_maps(session, timeout)
-        session._tiktok_dispatch_cache = {'fetched_at': time.time(), 'strategy_maps': maps}
-        return maps
+        session._tiktok_dispatch_cache = {'fetched_at': time.time(), 'strategy_maps': maps or [],
+                                          'ttl': _CACHE_TTL_SECONDS if maps is not None else _CACHE_RETRY_SECONDS}
+        return maps or []
     def cookie_value(name):
         return _session_cookie_value(session, name) or ""
 
@@ -314,7 +317,7 @@ def _get_strategy_maps(session, timeout=12):
         if time.monotonic() < expires_at:
             _DISPATCH_CACHE.move_to_end(key)
             return cached
-    fresh_maps = _fetch_strategy_maps(session, timeout)
+    fresh_maps = _fetch_strategy_maps(session, timeout) or []
     with _DISPATCH_CACHE_LOCK:
         expires_at, cached = _DISPATCH_CACHE.get(key, (0, []))
         now = time.monotonic()

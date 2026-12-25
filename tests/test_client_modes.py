@@ -534,6 +534,31 @@ class ModeTests(unittest.TestCase):
             routing._get_strategy_maps(stream.s)
             fetch.assert_called_once()
 
+    def test_mobile_tnc_answer_without_dispatch_rules_is_kept(self):
+        """iOS's TNC answers without dispatch rules: the first answer is taken and kept, not asked three times
+        per host lookup."""
+        from Libs import domain_routing as routing
+        calls = []
+        def get(url, **kwargs):
+            calls.append(url)
+            response = Mock(status_code=200, headers={})
+            response.raise_for_status = lambda: None
+            response.json = lambda: {'data': {'chromium_open': 1}, 'message': 'success'}
+            return response
+        with gui.Stream(cookies_path=self.cookies, device_type='mobile', device_profile={
+                'device_id': '333', 'install_id': '444', 'mobile_platform': 'iphone'}) as stream, \
+             patch.object(stream.s, 'get', side_effect=get):
+            self.assertEqual(routing._get_strategy_maps(stream.s), [])
+            routing._get_strategy_maps(stream.s)
+            routing.resolve_host('api-va.tiktokv.com', stream.s)
+        self.assertEqual(len(calls), 1)
+        with gui.Stream(cookies_path=self.cookies, device_type='mobile', device_profile={
+                'device_id': '333', 'install_id': '444'}) as stream, \
+             patch.object(stream.s, 'get', side_effect=OSError('offline')) as failing:
+            self.assertEqual(routing._get_strategy_maps(stream.s), [])
+            routing._get_strategy_maps(stream.s)   # a failure is retried only after the short retry period
+        self.assertEqual(failing.call_count, len(routing._tnc_discovery_endpoints(stream.s)))
+
     def test_desktop_runtime_metadata(self):
         from Libs import device_gen, domain_routing
 
