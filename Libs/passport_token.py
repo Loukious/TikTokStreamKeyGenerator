@@ -139,25 +139,28 @@ def _entry(device_id):
 
 def _key(device_id):
     """The device's ticket-guard key, created on first use (call with _lock held)."""
-    from Crypto.PublicKey import ECC
+    from Libs import p256
     entry = _entry(device_id)
     scalar = str(entry.get('ticket_guard_key') or '')
     if len(scalar) == 64:
         try:
-            return ECC.construct(curve='P-256', d=int(scalar, 16))
+            value = int(scalar, 16)
+            if 0 < value < p256.N:
+                return value
         except ValueError:
             pass
-    key = ECC.generate(curve='P-256')
-    entry['ticket_guard_key'] = f'{int(key.d):064x}'
+    value = p256.new_secret()
+    entry['ticket_guard_key'] = f'{value:064x}'
     _save()
-    return key
+    return value
 
 
 def public_key(device_id):
     """Base64 of the 65-byte uncompressed point, as tt-ticket-guard-public-key."""
     with _lock:
         key = _key(device_id)
-    return base64.b64encode(key.public_key().export_key(format='SEC1', compress=False)).decode()
+    from Libs import p256
+    return base64.b64encode(p256.public_point(key)).decode()
 
 
 def token(device_id, sessionid):
@@ -210,11 +213,10 @@ def ns_json(data):
 
 
 def _sign(device_id, content):
-    from Crypto.Hash import SHA256
-    from Crypto.Signature import DSS
+    from Libs import p256
     with _lock:
         key = _key(device_id)
-    return base64.b64encode(DSS.new(key, 'fips-186-3', encoding='der').sign(SHA256.new(content.encode()))).decode()
+    return base64.b64encode(p256.sign(key, content.encode())).decode()
 
 
 def ios_client_data(device_id, ticket, path, timestamp):
@@ -328,12 +330,11 @@ def set_ios_activated(device_id, version, channel, activated):
 
 def client_data(device_id, ticket, path, timestamp):
     """tt-ticket-guard-client-data: Base64 of ClientData in Gson's field order, signed with the device key."""
-    from Crypto.Hash import SHA256
-    from Crypto.Signature import DSS
+    from Libs import p256
     with _lock:
         key = _key(device_id)
     content = f'ticket={ticket}&path={path}&timestamp={int(timestamp)}'.encode()
-    sign = DSS.new(key, 'fips-186-3', encoding='der').sign(SHA256.new(content))
+    sign = p256.sign(key, content)
     data = {'req_content': 'ticket,path,timestamp', 'req_sign': base64.b64encode(sign).decode(),
             'timestamp': int(timestamp), 'ts_sign': ''}
     return base64.b64encode(gson_json(data).encode()).decode()
@@ -386,13 +387,12 @@ def dsign_due(device_id, *, force=False):
 
 def device_client_data(device_id, path, timestamp):
     """tt-device-guard-client-data: Base64 of the org.json object the app builds, signed with the device key."""
-    from Crypto.Hash import SHA256
-    from Crypto.Signature import DSS
+    from Libs import p256
     token, sign = device_token(device_id)
     with _lock:
         key = _key(device_id)
     content = f'device_token={token}&path={path}&timestamp={int(timestamp)}'.encode()
-    signature = base64.b64encode(DSS.new(key, 'fips-186-3', encoding='der').sign(SHA256.new(content))).decode()
+    signature = base64.b64encode(p256.sign(key, content)).decode()
     data = {'device_token': token, 'timestamp': int(timestamp), 'req_content': 'device_token,path,timestamp',
             'dtoken_sign': sign, 'dreq_sign': signature}
     return base64.b64encode(org_json(data).encode()).decode()
